@@ -91,6 +91,8 @@ function resolveQuestionConfig(config) {
     validationOverride: config.validationOverride || null,
     isOverriddenLocally,
     isActive: config.isActive !== false,
+    globalQuestionStatus: g.status || 'ACTIVE',
+    categoryIsActive: config.category ? config.category.isActive !== false : true,
     rawOverrides: {
       customTitleEn: config.customTitleEn,
       customTitleAz: config.customTitleAz,
@@ -132,6 +134,7 @@ function resolveDocumentConfig(config) {
     conditionalRulesJson: config.conditionalRulesJson || null,
     isOverriddenLocally,
     isActive: config.isActive !== false,
+    globalDocumentStatus: g.status || 'ACTIVE',
   };
 }
 
@@ -2142,6 +2145,162 @@ async function getPublicCountriesWithVisaStructure() {
   return countries;
 }
 
+function isVcmsAnswerFilled(ans) {
+  if (!ans) return false;
+  if (Array.isArray(ans.selectedOptionCodes) && ans.selectedOptionCodes.some((v) => String(v || '').trim() !== '')) {
+    return true;
+  }
+  if (Array.isArray(ans.structuredValue)) {
+    return ans.structuredValue.some((v) => {
+      if (v === null || v === undefined) return false;
+      if (typeof v === 'object') return Object.values(v).some((x) => String(x || '').trim() !== '');
+      return String(v).trim() !== '';
+    });
+  }
+  if (ans.structuredValue && typeof ans.structuredValue === 'object') {
+    return Object.values(ans.structuredValue).some((x) => String(x || '').trim() !== '');
+  }
+  if (ans.valueText !== undefined && ans.valueText !== null && String(ans.valueText).trim() !== '') {
+    return true;
+  }
+  return false;
+}
+
+function computeVcmsProgress(evaluatedQuestions = [], answersByQuestionCode = {}) {
+  const visibleQuestions = (evaluatedQuestions || []).filter((q) => q.evaluatedVisibility !== false);
+  const totalVisibleQuestions = visibleQuestions.length;
+  const answeredVisibleQuestions = visibleQuestions.filter((q) =>
+    isVcmsAnswerFilled(answersByQuestionCode[q.questionCode])
+  ).length;
+
+  const requiredVisible = visibleQuestions.filter((q) =>
+    q.evaluatedRequired !== undefined ? Boolean(q.evaluatedRequired) : Boolean(q.isRequired)
+  );
+  const answeredRequiredQuestions = requiredVisible.filter((q) =>
+    isVcmsAnswerFilled(answersByQuestionCode[q.questionCode])
+  ).length;
+  const missingRequiredQuestionCodes = requiredVisible
+    .filter((q) => !isVcmsAnswerFilled(answersByQuestionCode[q.questionCode]))
+    .map((q) => q.questionCode);
+
+  const progressPct =
+    totalVisibleQuestions > 0 ? Math.round((answeredVisibleQuestions / totalVisibleQuestions) * 100) : 0;
+
+  return {
+    totalVisibleQuestions,
+    answeredVisibleQuestions,
+    requiredVisibleQuestions: requiredVisible.length,
+    answeredRequiredQuestions,
+    missingRequiredQuestionCodes,
+    progressPct,
+  };
+}
+
+function resolveOptionLabels(cfg, selectedCodes) {
+  if (!Array.isArray(selectedCodes) || selectedCodes.length === 0) return '';
+  const overrideOpts =
+    Array.isArray(cfg?.optionsOverrideJson) && cfg.optionsOverrideJson.length > 0 ? cfg.optionsOverrideJson : [];
+  const globalOpts = Array.isArray(cfg?.globalQuestion?.options) ? cfg.globalQuestion.options : [];
+  const optionsPool = overrideOpts.length > 0 ? overrideOpts : globalOpts;
+
+  return selectedCodes
+    .map((code) => {
+      const matched = optionsPool.find(
+        (o) => String(o.optionCode || '').toUpperCase() === String(code || '').toUpperCase()
+      );
+      return matched ? matched.labelEn || matched.labelAz || code : code;
+    })
+    .filter(Boolean)
+    .join(', ');
+}
+
+function buildActiveEvaluatedSchema(rawCategories = [], rawQuestions = [], rawDocuments = [], answersByQuestionCode = {}) {
+  const activeCategories = (rawCategories || [])
+    .filter((cat) => cat.isActive !== false)
+    .sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0));
+  const activeCategoryIds = new Set(activeCategories.map((c) => c.id));
+
+  const activeQuestions = (rawQuestions || []).filter((q) => {
+    if (q.isActive === false) return false;
+    if (q.globalQuestionStatus && q.globalQuestionStatus !== 'ACTIVE') return false;
+    if (q.categoryIsActive === false) return false;
+    if (q.categoryId && !activeCategoryIds.has(q.categoryId)) return false;
+    return true;
+  });
+
+  const evaluatedQuestions = activeQuestions.map((q) => {
+    const evalState = evaluateConditionSet(
+      {
+        conditions: q.conditions,
+        conditionalJson: q.conditionalLogicJson,
+        baseRequired: q.isRequired,
+      },
+      answersByQuestionCode
+    );
+    return {
+      ...q,
+      evaluatedVisibility: evalState.isVisible,
+      evaluatedRequired: evalState.isRequired,
+    };
+  });
+
+  const activeDocuments = (rawDocuments || []).filter((d) => {
+    if (d.isActive === false) return false;
+    if (d.globalDocumentStatus && d.globalDocumentStatus !== 'ACTIVE') return false;
+    return true;
+  });
+
+  const evaluatedDocuments = activeDocuments.map((d) => {
+    const evalState = evaluateConditionSet(
+      {
+        conditions: d.conditions,
+        conditionalJson: d.conditionalRulesJson,
+        baseRequired: d.isRequired,
+      },
+      answersByQuestionCode
+    );
+    return {
+      ...d,
+      evaluatedVisibility: evalState.isVisible,
+      evaluatedRequired: evalState.isRequired,
+    };
+  });
+
+  const evaluatedCategories = activeCategories
+    .map((cat) => ({
+      ...cat,
+      questions: evaluatedQuestions
+        .filter((q) => q.categoryId === cat.id)
+        .sort((a, b) => (a.officialFormOrder ?? 0) - (b.officialFormOrder ?? 0)),
+    }))
+    .filter((cat) => cat.questions.length > 0);
+
+  // Include uncategorized active questions if any exist
+  const assignedIds = new Set(evaluatedCategories.flatMap((c) => c.questions.map((q) => q.configId || q.id)));
+  const orphanQuestions = evaluatedQuestions
+    .filter((q) => !assignedIds.has(q.configId || q.id))
+    .sort((a, b) => (a.officialFormOrder ?? 0) - (b.officialFormOrder ?? 0));
+
+  if (orphanQuestions.length > 0) {
+    evaluatedCategories.push({
+      id: 'UNCATEGORIZED',
+      code: 'UNCATEGORIZED',
+      nameEn: 'Additional Questions',
+      nameAz: 'Əlavə Suallar',
+      descriptionEn: null,
+      displayOrder: evaluatedCategories.length + 1,
+      isActive: true,
+      questions: orphanQuestions,
+    });
+  }
+
+  return {
+    evaluatedCategories,
+    evaluatedQuestions,
+    evaluatedDocuments,
+  };
+}
+
 async function getPublicPurposeFormSchema(purposeId, { applicantCountryCode = 'AZ', answersByQuestionCode = {} } = {}) {
   const workspace = await getPurposeWorkspace(purposeId);
   const countryId = workspace.purpose.country.id;
@@ -2171,45 +2330,13 @@ async function getPublicPurposeFormSchema(purposeId, { applicantCountryCode = 'A
     },
   });
 
-  // Evaluate visibility & required status for every question and document based on current answers
-  const evaluatedQuestions = workspace.questions.map((q) => {
-    const evalState = evaluateConditionSet(
-      {
-        conditions: q.conditions,
-        conditionalJson: q.conditionalLogicJson,
-        baseRequired: q.isRequired,
-      },
-      answersByQuestionCode
-    );
-    return {
-      ...q,
-      evaluatedVisibility: evalState.isVisible,
-      evaluatedRequired: evalState.isRequired,
-    };
-  });
-
-  const evaluatedDocuments = workspace.documents.map((d) => {
-    const evalState = evaluateConditionSet(
-      {
-        conditions: d.conditions,
-        conditionalJson: d.conditionalRulesJson,
-        baseRequired: d.isRequired,
-      },
-      answersByQuestionCode
-    );
-    return {
-      ...d,
-      evaluatedVisibility: evalState.isVisible,
-      evaluatedRequired: evalState.isRequired,
-    };
-  });
-
-  const evaluatedCategories = workspace.categories.map((cat) => ({
-    ...cat,
-    questions: evaluatedQuestions
-      .filter((q) => q.categoryId === cat.id)
-      .sort((a, b) => a.officialFormOrder - b.officialFormOrder),
-  }));
+  // Strictly filter out deactivated categories/questions/documents for customer-facing forms
+  const { evaluatedCategories, evaluatedQuestions, evaluatedDocuments } = buildActiveEvaluatedSchema(
+    workspace.categories,
+    workspace.questions,
+    workspace.documents,
+    answersByQuestionCode
+  );
 
   return {
     purpose: workspace.purpose,
@@ -2222,6 +2349,114 @@ async function getPublicPurposeFormSchema(purposeId, { applicantCountryCode = 'A
   };
 }
 
+async function resolveActivePurposeIdForDossier(dossier) {
+  if (!dossier) return null;
+  if (dossier.visaPurposeId) return dossier.visaPurposeId;
+
+  let targetCountryId = dossier.countryId;
+  const gbDest = String(dossier.groupBatch?.destination || '').trim();
+  if (gbDest) {
+    const curCountryCode = String(dossier.country?.code || '').toUpperCase();
+    const curCountryEn = String(dossier.country?.nameEn || '').toLowerCase();
+    const curCountryAz = String(dossier.country?.nameAz || '').toLowerCase();
+    const destLower = gbDest.toLowerCase();
+    const matchesCurrent =
+      curCountryCode === gbDest.toUpperCase() ||
+      (curCountryEn && (curCountryEn === destLower || curCountryEn.includes(destLower) || destLower.includes(curCountryEn))) ||
+      (curCountryAz && (curCountryAz === destLower || curCountryAz.includes(destLower) || destLower.includes(curCountryAz)));
+
+    if (!matchesCurrent) {
+      const matchedCountry = await prisma.country.findFirst({
+        where: {
+          OR: [
+            { code: gbDest.toUpperCase() },
+            { nameEn: { equals: gbDest } },
+            { nameAz: { equals: gbDest } },
+            { nameEn: { contains: gbDest } },
+            { nameAz: { contains: gbDest } },
+          ],
+        },
+        select: { id: true },
+      });
+      if (matchedCountry?.id) {
+        targetCountryId = matchedCountry.id;
+      }
+    }
+  }
+
+  if (!targetCountryId) return null;
+
+  const activePurposes = await prisma.visaPurpose.findMany({
+    where: {
+      status: 'ACTIVE',
+      visaType: {
+        countryId: targetCountryId,
+        status: 'ACTIVE',
+      },
+    },
+    include: {
+      visaType: { select: { id: true, stayCategory: true, displayOrder: true } },
+      _count: {
+        select: {
+          questionConfigs: { where: { isActive: true } },
+          documentConfigs: { where: { isActive: true } },
+        },
+      },
+    },
+    orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
+  });
+
+  if (activePurposes.length === 0) return null;
+
+  const targetStay = dossier.groupBatch?.duration
+    ? String(dossier.groupBatch.duration).toLowerCase() === 'long'
+      ? 'LONG'
+      : 'SHORT'
+    : null;
+  const reasonLower = String(dossier.groupBatch?.projectReason || '').trim().toLowerCase();
+
+  // Priority 1: Match groupBatch stayCategory + projectReason
+  if (reasonLower) {
+    const byStayAndReason = activePurposes.find(
+      (p) =>
+        (!targetStay || p.visaType?.stayCategory === targetStay) &&
+        (String(p.nameEn || '').toLowerCase().includes(reasonLower) ||
+          String(p.nameAz || '').toLowerCase().includes(reasonLower))
+    );
+    if (byStayAndReason) return byStayAndReason.id;
+  }
+
+  // Priority 2: Active purpose matching legacyVisaCategoryId
+  if (dossier.visaCategoryId) {
+    const byLegacyCat = activePurposes.find((p) => p.legacyVisaCategoryId === dossier.visaCategoryId);
+    if (byLegacyCat) return byLegacyCat.id;
+  }
+
+  // Priority 3: Active purpose matching targetStay with configured questions or documents
+  if (targetStay) {
+    const byStayConfigured = activePurposes.find(
+      (p) =>
+        p.visaType?.stayCategory === targetStay &&
+        ((p._count?.questionConfigs || 0) > 0 || (p._count?.documentConfigs || 0) > 0)
+    );
+    if (byStayConfigured) return byStayConfigured.id;
+  }
+
+  // Priority 4: Any active purpose with configured questions or documents
+  const anyConfigured = activePurposes.find(
+    (p) => (p._count?.questionConfigs || 0) > 0 || (p._count?.documentConfigs || 0) > 0
+  );
+  if (anyConfigured) return anyConfigured.id;
+
+  // Priority 5: First active purpose by stayCategory or displayOrder
+  if (targetStay) {
+    const byStay = activePurposes.find((p) => p.visaType?.stayCategory === targetStay);
+    if (byStay) return byStay.id;
+  }
+
+  return activePurposes[0].id;
+}
+
 async function getApplicantAnswersAndSchema({ dossierId, applicantId }) {
   const dossier = await prisma.dossier.findUnique({
     where: { id: dossierId },
@@ -2230,6 +2465,14 @@ async function getApplicantAnswersAndSchema({ dossierId, applicantId }) {
       visaCategory: true,
       visaType: true,
       visaPurpose: true,
+      groupBatch: {
+        select: {
+          id: true,
+          destination: true,
+          duration: true,
+          projectReason: true,
+        },
+      },
       configurationVersion: {
         select: {
           id: true,
@@ -2248,18 +2491,24 @@ async function getApplicantAnswersAndSchema({ dossierId, applicantId }) {
     throw err;
   }
 
-  let purposeId = dossier.visaPurposeId;
-  if (!purposeId) {
-    // Resolve fallback purpose by countryId + legacyVisaCategoryId or first active purpose
-    const matchedPurpose = await prisma.visaPurpose.findFirst({
-      where: {
-        visaType: { countryId: dossier.countryId },
-        OR: [{ legacyVisaCategoryId: dossier.visaCategoryId }, { status: 'ACTIVE' }],
-      },
-      orderBy: { displayOrder: 'asc' },
-    });
-    purposeId = matchedPurpose?.id || null;
-  }
+  const purposeId = await resolveActivePurposeIdForDossier(dossier);
+
+  const applicantProfile = applicantId
+    ? await prisma.applicant.findUnique({
+        where: { id: applicantId },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          passportNumber: true,
+          birthDate: true,
+          nationality: true,
+          gender: true,
+          familyRole: true,
+          formDataJson: true,
+        },
+      })
+    : null;
 
   const savedAnswers = applicantId
     ? await prisma.applicantQuestionAnswer.findMany({
@@ -2272,7 +2521,7 @@ async function getApplicantAnswersAndSchema({ dossierId, applicantId }) {
     answersByQuestionCode[ans.questionCode] = {
       valueText: ans.valueText,
       selectedOptionCodes: ans.selectedOptionCodesJson || [],
-      structuredValue: ans.structuredValueJson || null,
+      structuredValue: ans.structuredValueJson ?? null,
     };
   }
 
@@ -2287,11 +2536,17 @@ async function getApplicantAnswersAndSchema({ dossierId, applicantId }) {
         for (const vt of snap.visaTypes) {
           const matchedP = (vt.purposes || []).find((p) => p.id === purposeId);
           if (matchedP) {
+            const { evaluatedCategories, evaluatedQuestions, evaluatedDocuments } = buildActiveEvaluatedSchema(
+              matchedP.questionCategories || [],
+              matchedP.resolvedQuestions || [],
+              matchedP.resolvedDocuments || [],
+              answersByQuestionCode
+            );
             schema = {
               purpose: { ...matchedP, visaType: vt, country: snap.country },
-              categories: matchedP.questionCategories || [],
-              questions: matchedP.resolvedQuestions || [],
-              documents: matchedP.resolvedDocuments || [],
+              categories: evaluatedCategories,
+              questions: evaluatedQuestions,
+              documents: evaluatedDocuments,
               visaApplicationCentre: snap.visaApplicationCentres?.[0] || null,
               embassy: snap.embassies?.[0] || null,
               appointmentProviders: snap.appointmentProviders || [],
@@ -2303,10 +2558,44 @@ async function getApplicantAnswersAndSchema({ dossierId, applicantId }) {
     }
   }
 
+  const progress = computeVcmsProgress(schema?.questions || [], answersByQuestionCode);
+
+  const additionalDocumentRequests = applicantId
+    ? await prisma.additionalDocumentRequest.findMany({
+        where: {
+          dossierId,
+          applicantId,
+          status: { not: 'CANCELLED' },
+        },
+        include: {
+          requestedBy: { select: { id: true, fullName: true, role: true } },
+          uploadedDocument: {
+            select: {
+              id: true,
+              dossierId: true,
+              applicantId: true,
+              requiredDocumentType: true,
+              globalDocumentCode: true,
+              fileUrl: true,
+              fileName: true,
+              fileSize: true,
+              isMandatory: true,
+              status: true,
+              operatorNotes: true,
+              reviewedAt: true,
+              createdAt: true,
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      })
+    : [];
+
   return {
     dossierId,
     applicantId,
     purposeId,
+    applicant: applicantProfile,
     visaType: dossier.visaType || schema?.purpose?.visaType || null,
     visaPurpose: dossier.visaPurpose || schema?.purpose || null,
     configurationVersion: dossier.configurationVersion
@@ -2319,14 +2608,251 @@ async function getApplicantAnswersAndSchema({ dossierId, applicantId }) {
       : null,
     savedAnswers,
     answersByQuestionCode,
+    progress,
     schema,
+    additionalDocumentRequests,
   };
+}
+
+function buildAnswersByQuestionCode(questionAnswers = []) {
+  const map = {};
+  for (const ans of questionAnswers || []) {
+    if (!ans || !ans.questionCode) continue;
+    map[ans.questionCode] = {
+      valueText: ans.valueText,
+      selectedOptionCodes: Array.isArray(ans.selectedOptionCodesJson) ? ans.selectedOptionCodesJson : [],
+      structuredValue: ans.structuredValueJson ?? null,
+    };
+  }
+  return map;
+}
+
+function doesUploadedDocMatchVcmsDoc(uploadedDoc, vcmsDoc) {
+  if (!uploadedDoc || !vcmsDoc) return false;
+  const configId = vcmsDoc.configId || vcmsDoc.id || null;
+  const docCode = vcmsDoc.documentCode ? String(vcmsDoc.documentCode).trim().toUpperCase() : null;
+  const legacyCode = vcmsDoc.legacyDocCode
+    ? String(vcmsDoc.legacyDocCode).trim().toUpperCase()
+    : docCode;
+
+  if (configId && uploadedDoc.purposeDocumentConfigId === configId) return true;
+
+  const uploadedGlobalCode = uploadedDoc.globalDocumentCode
+    ? String(uploadedDoc.globalDocumentCode).trim().toUpperCase()
+    : null;
+  const uploadedReqType = uploadedDoc.requiredDocumentType
+    ? String(uploadedDoc.requiredDocumentType).trim().toUpperCase()
+    : null;
+
+  if (docCode && uploadedGlobalCode && uploadedGlobalCode === docCode) return true;
+  if (legacyCode && uploadedReqType && uploadedReqType === legacyCode) return true;
+  if (docCode && uploadedReqType && uploadedReqType === docCode) return true;
+  return false;
+}
+
+/**
+ * Resolves the dossier's active VCMS schema ONCE and evaluates per-applicant
+ * progress, answers map, and required-document coverage in memory (zero N+1 queries).
+ */
+async function resolveDossierVcmsBundle(dossier) {
+  const applicantEnrichmentsById = {};
+  if (!dossier) {
+    return { vcmsSchema: null, applicantEnrichmentsById };
+  }
+
+  const allDocuments = Array.isArray(dossier.documents) ? dossier.documents : [];
+  const sharedFamilyDocs = allDocuments.filter((d) => d && d.isSharedWithFamily === true);
+  const applicants = Array.isArray(dossier.applicants) ? dossier.applicants : [];
+
+  let purposeId = null;
+  try {
+    purposeId = await resolveActivePurposeIdForDossier(dossier);
+  } catch (_) {
+    purposeId = null;
+  }
+
+  let rawCategories = [];
+  let rawQuestions = [];
+  let rawDocuments = [];
+  let resolvedPurpose = null;
+  let hasResolvedSchema = false;
+
+  if (purposeId) {
+    try {
+      const workspace = await getPurposeWorkspace(purposeId);
+      rawCategories = workspace.categories || [];
+      rawQuestions = workspace.questions || [];
+      rawDocuments = workspace.documents || [];
+      resolvedPurpose = workspace.purpose || null;
+      hasResolvedSchema = true;
+    } catch (_) {
+      // Fallback to immutable ConfigurationVersion snapshot if live purpose was archived/removed
+      let snap = dossier.configurationVersion?.snapshotJson || null;
+      if (!snap && dossier.configurationVersionId) {
+        try {
+          const cv = await prisma.configurationVersion.findUnique({
+            where: { id: dossier.configurationVersionId },
+            select: { snapshotJson: true },
+          });
+          snap = cv?.snapshotJson || null;
+        } catch (_) {
+          snap = null;
+        }
+      }
+
+      if (snap && Array.isArray(snap.visaTypes)) {
+        for (const vt of snap.visaTypes) {
+          const matchedP = (vt.purposes || []).find((p) => p.id === purposeId);
+          if (matchedP) {
+            rawCategories = matchedP.questionCategories || [];
+            rawQuestions = matchedP.resolvedQuestions || [];
+            rawDocuments = matchedP.resolvedDocuments || [];
+            resolvedPurpose = { ...matchedP, visaType: vt, country: snap.country };
+            hasResolvedSchema = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  let vcmsSchema = null;
+  if (hasResolvedSchema) {
+    const baseEvaluated = buildActiveEvaluatedSchema(rawCategories, rawQuestions, rawDocuments, {});
+    vcmsSchema = {
+      purposeId,
+      purpose: resolvedPurpose
+        ? {
+            id: resolvedPurpose.id,
+            code: resolvedPurpose.code,
+            nameEn: resolvedPurpose.nameEn,
+            nameAz: resolvedPurpose.nameAz,
+          }
+        : null,
+      visaType: dossier.visaType
+        ? {
+            id: dossier.visaType.id,
+            code: dossier.visaType.code,
+            nameEn: dossier.visaType.nameEn,
+            nameAz: dossier.visaType.nameAz,
+          }
+        : resolvedPurpose?.visaType
+          ? {
+              id: resolvedPurpose.visaType.id,
+              code: resolvedPurpose.visaType.code,
+              nameEn: resolvedPurpose.visaType.nameEn,
+              nameAz: resolvedPurpose.visaType.nameAz,
+            }
+          : null,
+      visaPurpose: dossier.visaPurpose
+        ? {
+            id: dossier.visaPurpose.id,
+            code: dossier.visaPurpose.code,
+            nameEn: dossier.visaPurpose.nameEn,
+            nameAz: dossier.visaPurpose.nameAz,
+          }
+        : resolvedPurpose
+          ? {
+              id: resolvedPurpose.id,
+              code: resolvedPurpose.code,
+              nameEn: resolvedPurpose.nameEn,
+              nameAz: resolvedPurpose.nameAz,
+            }
+          : null,
+      configurationVersion: dossier.configurationVersion
+        ? {
+            id: dossier.configurationVersion.id,
+            versionNumber: dossier.configurationVersion.versionNumber,
+            publishedAt: dossier.configurationVersion.publishedAt,
+            changeSummary: dossier.configurationVersion.changeSummary,
+          }
+        : null,
+      categories: baseEvaluated.evaluatedCategories,
+      questions: baseEvaluated.evaluatedQuestions,
+      documents: baseEvaluated.evaluatedDocuments,
+    };
+  }
+
+  for (const app of applicants) {
+    if (!app || !app.id) continue;
+    const vcmsAnswersByCode = buildAnswersByQuestionCode(app.questionAnswers || []);
+    const applicantDocs = allDocuments.filter((d) => d && d.applicantId === app.id);
+
+    if (hasResolvedSchema) {
+      const evaluated = buildActiveEvaluatedSchema(
+        rawCategories,
+        rawQuestions,
+        rawDocuments,
+        vcmsAnswersByCode
+      );
+      const vcmsProgress = computeVcmsProgress(evaluated.evaluatedQuestions, vcmsAnswersByCode);
+      const requiredDocuments = (evaluated.evaluatedDocuments || [])
+        .filter((d) => d.evaluatedVisibility !== false)
+        .map((reqDoc) => {
+          const ownMatches = applicantDocs.filter((uDoc) => doesUploadedDocMatchVcmsDoc(uDoc, reqDoc));
+          const sharedMatches =
+            ownMatches.length === 0
+              ? sharedFamilyDocs.filter((uDoc) => doesUploadedDocMatchVcmsDoc(uDoc, reqDoc))
+              : [];
+          const isUploaded = ownMatches.length > 0;
+          const coveredBySharedDocument = !isUploaded && sharedMatches.length > 0;
+          const primaryMatch = ownMatches[0] || sharedMatches[0] || null;
+
+          return {
+            configId: reqDoc.configId || reqDoc.id,
+            documentCode: reqDoc.documentCode || null,
+            legacyDocCode: reqDoc.legacyDocCode || reqDoc.documentCode || null,
+            nameEn: reqDoc.nameEn || reqDoc.documentCode || 'Required Document',
+            nameAz: reqDoc.nameAz || reqDoc.nameEn || reqDoc.documentCode || 'Required Document',
+            descriptionEn: reqDoc.descriptionEn || null,
+            isRequired:
+              reqDoc.evaluatedRequired !== undefined
+                ? Boolean(reqDoc.evaluatedRequired)
+                : reqDoc.isRequired !== false,
+            isUploaded,
+            coveredBySharedDocument,
+            isSatisfied: isUploaded || coveredBySharedDocument,
+            uploadedDocumentIds: ownMatches.map((d) => d.id),
+            sharedDocumentIds: sharedMatches.map((d) => d.id),
+            latestStatus: primaryMatch ? primaryMatch.status : null,
+          };
+        });
+
+      applicantEnrichmentsById[app.id] = {
+        vcmsAnswersByCode,
+        vcmsProgress,
+        requiredDocuments,
+      };
+    } else {
+      applicantEnrichmentsById[app.id] = {
+        vcmsAnswersByCode,
+        vcmsProgress: null,
+        requiredDocuments: [],
+      };
+    }
+  }
+
+  return { vcmsSchema, applicantEnrichmentsById };
 }
 
 async function saveApplicantQuestionAnswers({ dossierId, applicantId, answers = [], actorId }) {
   const applicant = await prisma.applicant.findUnique({
     where: { id: applicantId },
-    include: { dossier: true },
+    include: {
+      dossier: {
+        include: {
+          country: true,
+          groupBatch: {
+            select: {
+              id: true,
+              destination: true,
+              duration: true,
+              projectReason: true,
+            },
+          },
+        },
+      },
+    },
   });
   if (!applicant) {
     const err = new Error('Applicant not found');
@@ -2334,16 +2860,9 @@ async function saveApplicantQuestionAnswers({ dossierId, applicantId, answers = 
     throw err;
   }
 
-  let purposeId = applicant.dossier?.visaPurposeId;
-  if (!purposeId && applicant.dossier?.countryId) {
-    const fallbackPurpose = await prisma.visaPurpose.findFirst({
-      where: { visaType: { countryId: applicant.dossier.countryId } },
-      orderBy: { displayOrder: 'asc' },
-    });
-    purposeId = fallbackPurpose?.id || null;
-  }
+  const purposeId = await resolveActivePurposeIdForDossier(applicant.dossier);
 
-  return await prisma.$transaction(async (tx) => {
+  const txResult = await prisma.$transaction(async (tx) => {
     const pdfFormSync = {
       ...(typeof applicant.formDataJson === 'object' && applicant.formDataJson ? applicant.formDataJson : {}),
     };
@@ -2353,23 +2872,32 @@ async function saveApplicantQuestionAnswers({ dossierId, applicantId, answers = 
       let configId = item.purposeQuestionConfigId || item.configId;
       let questionCode = item.questionCode;
       let pdfKey = null;
+      let cfg = null;
 
       if (configId) {
-        const cfg = await tx.purposeQuestionConfig.findUnique({
+        cfg = await tx.purposeQuestionConfig.findUnique({
           where: { id: configId },
-          include: { globalQuestion: true },
+          include: {
+            globalQuestion: {
+              include: { options: { orderBy: { displayOrder: 'asc' } } },
+            },
+          },
         });
         if (cfg) {
           questionCode = cfg.globalQuestion?.questionCode || questionCode;
           pdfKey = cfg.globalQuestion?.schengenPdfFieldKey || null;
         }
       } else if (questionCode && purposeId) {
-        const cfg = await tx.purposeQuestionConfig.findFirst({
+        cfg = await tx.purposeQuestionConfig.findFirst({
           where: {
             visaPurposeId: purposeId,
             globalQuestion: { questionCode },
           },
-          include: { globalQuestion: true },
+          include: {
+            globalQuestion: {
+              include: { options: { orderBy: { displayOrder: 'asc' } } },
+            },
+          },
         });
         if (cfg) {
           configId = cfg.id;
@@ -2382,8 +2910,17 @@ async function saveApplicantQuestionAnswers({ dossierId, applicantId, answers = 
       const valueText = item.valueText !== undefined && item.valueText !== null ? String(item.valueText) : null;
       const selectedOptionCodesJson = Array.isArray(item.selectedOptionCodes)
         ? item.selectedOptionCodes
-        : item.selectedOptionCodesJson || null;
-      const structuredValueJson = item.structuredValue || item.structuredValueJson || null;
+        : Array.isArray(item.selectedOptionCodesJson)
+          ? item.selectedOptionCodesJson
+          : null;
+      const structuredValueJson =
+        item.structuredValue !== undefined
+          ? item.structuredValue
+          : item.structuredValueJson !== undefined
+            ? item.structuredValueJson
+            : item.valueJson !== undefined
+              ? item.valueJson
+              : null;
 
       const saved = await tx.applicantQuestionAnswer.upsert({
         where: {
@@ -2411,22 +2948,50 @@ async function saveApplicantQuestionAnswers({ dossierId, applicantId, answers = 
       upserted.push(saved);
 
       if (pdfKey) {
-        pdfFormSync[pdfKey] =
-          valueText ??
-          (Array.isArray(selectedOptionCodesJson) ? selectedOptionCodesJson.join(', ') : null) ??
-          structuredValueJson;
+        const effectiveType = String(cfg?.customAnswerType || cfg?.globalQuestion?.answerType || 'TEXT').toUpperCase();
+        if (['SINGLE_SELECT', 'MULTIPLE_SELECT'].includes(effectiveType) && Array.isArray(selectedOptionCodesJson)) {
+          const humanLabel = resolveOptionLabels(cfg, selectedOptionCodesJson);
+          pdfFormSync[pdfKey] = humanLabel || valueText || '';
+        } else if (valueText !== null) {
+          pdfFormSync[pdfKey] = valueText;
+        } else if (Array.isArray(structuredValueJson)) {
+          pdfFormSync[pdfKey] = structuredValueJson.join(', ');
+        } else {
+          pdfFormSync[pdfKey] = structuredValueJson;
+        }
       }
     }
 
-    // Sync core Applicant columns + 37-point Schengen formDataJson
+    // Build core Applicant column sync payload
+    const applicantUpdateData = {
+      formDataJson: pdfFormSync,
+    };
+    if (pdfFormSync.firstName && String(pdfFormSync.firstName).trim()) {
+      applicantUpdateData.firstName = String(pdfFormSync.firstName).trim();
+    }
+    if (pdfFormSync.lastName && String(pdfFormSync.lastName).trim()) {
+      applicantUpdateData.lastName = String(pdfFormSync.lastName).trim();
+    }
+    if (pdfFormSync.passportNumber && String(pdfFormSync.passportNumber).trim()) {
+      applicantUpdateData.passportNumber = String(pdfFormSync.passportNumber).trim().toUpperCase();
+    }
+    if (pdfFormSync.nationality && String(pdfFormSync.nationality).trim()) {
+      applicantUpdateData.nationality = String(pdfFormSync.nationality).trim();
+    }
+    if (pdfFormSync.gender && String(pdfFormSync.gender).trim()) {
+      const gStr = String(pdfFormSync.gender).trim().toUpperCase();
+      applicantUpdateData.gender = gStr.startsWith('F') || gStr.includes('FEMALE') ? 'FEMALE' : 'MALE';
+    }
+    if (pdfFormSync.birthDate && String(pdfFormSync.birthDate).trim()) {
+      const parsedDob = new Date(pdfFormSync.birthDate);
+      if (!isNaN(parsedDob.getTime())) {
+        applicantUpdateData.birthDate = parsedDob;
+      }
+    }
+
     await tx.applicant.update({
       where: { id: applicantId },
-      data: {
-        ...(pdfFormSync.firstName ? { firstName: String(pdfFormSync.firstName) } : {}),
-        ...(pdfFormSync.lastName ? { lastName: String(pdfFormSync.lastName) } : {}),
-        ...(pdfFormSync.passportNumber ? { passportNumber: String(pdfFormSync.passportNumber) } : {}),
-        formDataJson: pdfFormSync,
-      },
+      data: applicantUpdateData,
     });
 
     await recordVcmsAudit(
@@ -2438,6 +3003,41 @@ async function saveApplicantQuestionAnswers({ dossierId, applicantId, answers = 
 
     return { savedCount: upserted.length, answers: upserted, syncedFormData: pdfFormSync };
   });
+
+  // Compute real VCMS completion progress after save and persist into formDataJson.formProgress
+  let progress = {
+    totalVisibleQuestions: 0,
+    answeredVisibleQuestions: 0,
+    requiredVisibleQuestions: 0,
+    answeredRequiredQuestions: 0,
+    missingRequiredQuestionCodes: [],
+    progressPct: 0,
+  };
+  try {
+    const refreshed = await getApplicantAnswersAndSchema({
+      dossierId: dossierId || applicant.dossierId,
+      applicantId,
+    });
+    if (refreshed?.progress) {
+      progress = refreshed.progress;
+      const updatedSyncedForm = {
+        ...txResult.syncedFormData,
+        formProgress: progress.progressPct,
+        vcmsAnsweredCount: progress.answeredVisibleQuestions,
+        vcmsTotalCount: progress.totalVisibleQuestions,
+      };
+      await prisma.applicant.update({
+        where: { id: applicantId },
+        data: { formDataJson: updatedSyncedForm },
+      });
+      txResult.syncedFormData = updatedSyncedForm;
+    }
+  } catch (_) {}
+
+  return {
+    ...txResult,
+    progress,
+  };
 }
 
 module.exports = {
@@ -2485,7 +3085,10 @@ module.exports = {
   importQuestionsBatch,
   getPublicCountriesWithVisaStructure,
   getPublicPurposeFormSchema,
+  resolveActivePurposeIdForDossier,
   getApplicantAnswersAndSchema,
+  resolveDossierVcmsBundle,
   saveApplicantQuestionAnswers,
+  computeVcmsProgress,
   validateQuestionValue,
 };

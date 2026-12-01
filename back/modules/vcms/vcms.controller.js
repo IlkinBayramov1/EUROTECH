@@ -3,6 +3,15 @@ const prisma = require('../../config/db');
 const ApiResponse = require('../../core/api.response');
 const vcmsService = require('./services/vcms.service');
 const appointmentEngine = require('./services/appointmentEngine.service');
+const {
+  STAFF_ROLES,
+  PORTAL_USER_ROLES,
+  ADMIN_PERMISSION_MODULES,
+  isStaffRole,
+  isPortalUserRole,
+  normalizeAdminPermissions,
+  resolveEffectiveAdminPermissions,
+} = require('../../utils/adminPermissions.util');
 
 // ============================================================================
 // 1. DESTINATIONS, VISA TYPES & PURPOSES
@@ -625,46 +634,102 @@ async function adminRescheduleBooking(req, res) {
 }
 
 // ============================================================================
-// 7. USER MANAGEMENT (/api/v1/admin/users)
+// 7. USER & ADMIN ROLE MANAGEMENT (/api/v1/admin/vcms/users)
 // ============================================================================
+
+const SAFE_USER_SELECT = {
+  id: true,
+  username: true,
+  email: true,
+  role: true,
+  fullName: true,
+  phone: true,
+  companyName: true,
+  accountStatus: true,
+  agentTier: true,
+  isVerified: true,
+  adminPermissionsJson: true,
+  createdAt: true,
+  _count: {
+    select: { dossiers: true, appointments: true, groupBatches: true },
+  },
+};
+
+function formatAdminListUser(u) {
+  const staff = isStaffRole(u.role);
+  return {
+    id: u.id,
+    username: u.username,
+    email: u.email,
+    role: u.role,
+    accountCategory: staff ? 'STAFF' : 'PORTAL_USER',
+    fullName: u.fullName,
+    phone: u.phone,
+    companyName: u.companyName,
+    accountStatus: u.accountStatus,
+    agentTier: u.agentTier,
+    isVerified: u.isVerified,
+    createdAt: u.createdAt,
+    adminPermissions: staff ? resolveEffectiveAdminPermissions(u.role, u.adminPermissionsJson) : null,
+    hasCustomPermissions: staff ? Boolean(u.adminPermissionsJson) : false,
+    _count: u._count,
+  };
+}
 
 async function listUsers(req, res) {
   try {
-    const { role, status, search } = req.query;
+    const { category = 'ALL', role, status, search } = req.query;
+    const cat = String(category || 'ALL').toUpperCase();
     const where = {};
-    if (role && role !== 'ALL') where.role = role;
-    if (status && status !== 'ALL') where.accountStatus = status;
+
+    if (cat === 'STAFF') {
+      where.role =
+        role && role !== 'ALL' && STAFF_ROLES.includes(String(role).toUpperCase())
+          ? String(role).toUpperCase()
+          : { in: STAFF_ROLES };
+    } else if (cat === 'PORTAL_USERS') {
+      where.role =
+        role && role !== 'ALL' && PORTAL_USER_ROLES.includes(String(role).toUpperCase())
+          ? String(role).toUpperCase()
+          : { in: PORTAL_USER_ROLES };
+    } else if (role && role !== 'ALL') {
+      where.role = String(role).toUpperCase();
+    }
+
+    if (status && status !== 'ALL') where.accountStatus = String(status).toUpperCase();
     if (search && String(search).trim()) {
       const q = String(search).trim();
+      const compact = q.replace(/\s+/g, '');
       where.OR = [
         { fullName: { contains: q } },
         { email: { contains: q } },
         { username: { contains: q } },
+        { phone: { contains: q } },
         { companyName: { contains: q } },
+        { passportNumber: { contains: compact || q } },
       ];
     }
 
-    const users = await prisma.user.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        username: true,
-        email: true,
-        role: true,
-        fullName: true,
-        phone: true,
-        companyName: true,
-        accountStatus: true,
-        agentTier: true,
-        isVerified: true,
-        createdAt: true,
-        _count: {
-          select: { dossiers: true, appointments: true, groupBatches: true },
-        },
+    const [rows, staffCount, portalUsersCount, bannedPortalUsersCount] = await Promise.all([
+      prisma.user.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        select: SAFE_USER_SELECT,
+      }),
+      prisma.user.count({ where: { role: { in: STAFF_ROLES } } }),
+      prisma.user.count({ where: { role: { in: PORTAL_USER_ROLES } } }),
+      prisma.user.count({ where: { role: { in: PORTAL_USER_ROLES }, accountStatus: 'SUSPENDED' } }),
+    ]);
+
+    return ApiResponse.success(res, {
+      users: rows.map(formatAdminListUser),
+      counts: {
+        staffCount,
+        portalUsersCount,
+        bannedPortalUsersCount,
       },
+      permissionCatalog: ADMIN_PERMISSION_MODULES,
     });
-    return ApiResponse.success(res, { users });
   } catch (err) {
     return ApiResponse.error(res, err.message, err.statusCode || 400);
   }
@@ -672,41 +737,65 @@ async function listUsers(req, res) {
 
 async function createUserByAdmin(req, res) {
   try {
-    const { email, fullName, role, phone, companyName, password, username, agentTier } = req.body;
+    const { email, fullName, role = 'OPERATOR', phone, password, username, adminPermissions } = req.body || {};
     if (!email || !fullName) {
       return ApiResponse.error(res, 'Email and Full Name are required', 400);
     }
 
-    const existing = await prisma.user.findUnique({ where: { email: String(email).trim().toLowerCase() } });
+    const normalizedRole = String(role || 'OPERATOR').toUpperCase();
+    if (!isStaffRole(normalizedRole)) {
+      return ApiResponse.error(
+        res,
+        'Only admin and staff roles (ADMIN, MANAGER, OPERATOR) can be created from Users & Roles.',
+        400
+      );
+    }
+
+    const cleanEmail = String(email).trim().toLowerCase();
+    const existing = await prisma.user.findUnique({ where: { email: cleanEmail } });
     if (existing) {
       return ApiResponse.error(res, 'User with this email already exists', 409);
     }
 
+    const effectivePermissions = adminPermissions
+      ? normalizeAdminPermissions(adminPermissions, normalizedRole)
+      : null;
+
     const passwordHash = await bcrypt.hash(password || 'EuroTech2026!', 10);
     const created = await prisma.user.create({
       data: {
-        email: String(email).trim().toLowerCase(),
-        username: username || `EUR-${Date.now().toString().slice(-6)}`,
+        email: cleanEmail,
+        username: username || `ADM-${Date.now().toString().slice(-6)}`,
         passwordHash,
         fullName: String(fullName).trim(),
-        role: role || 'OPERATOR',
-        phone: phone || null,
-        companyName: companyName || null,
+        role: normalizedRole,
+        phone: phone ? String(phone).trim() : null,
         accountStatus: 'ACTIVE',
         isVerified: true,
-        ...(agentTier ? { agentTier } : {}),
+        adminPermissionsJson: effectivePermissions,
       },
+      select: SAFE_USER_SELECT,
     });
 
     await prisma.auditLog.create({
       data: {
         userId: req.user?.id || null,
-        action: 'ADMIN_USER_CREATED',
-        details: { createdUserId: created.id, email: created.email, role: created.role },
+        action: 'ADMIN_STAFF_CREATED',
+        details: {
+          createdUserId: created.id,
+          email: created.email,
+          role: created.role,
+          hasCustomPermissions: Boolean(effectivePermissions),
+        },
       },
     });
 
-    return ApiResponse.success(res, { user: created }, 'User created successfully', 201);
+    return ApiResponse.success(
+      res,
+      { user: formatAdminListUser(created) },
+      'Admin / Staff account created successfully',
+      201
+    );
   } catch (err) {
     return ApiResponse.error(res, err.message, 400);
   }
@@ -715,37 +804,197 @@ async function createUserByAdmin(req, res) {
 async function updateUserByAdmin(req, res) {
   try {
     const { userId } = req.params;
-    const { role, accountStatus, fullName, phone, companyName, agentTier, newPassword } = req.body;
+    const {
+      role,
+      accountStatus,
+      fullName,
+      phone,
+      companyName,
+      agentTier,
+      newPassword,
+      adminPermissions,
+      resetPermissionsToRoleDefault,
+      banReason,
+    } = req.body || {};
+
+    const target = await prisma.user.findUnique({
+      where: { id: userId },
+      select: SAFE_USER_SELECT,
+    });
+
+    if (!target) {
+      return ApiResponse.error(res, 'User not found', 404);
+    }
+
+    // STRICT SEPARATION: Portal users (INDIVIDUAL, AGENT_TUR_OPERATOR, CORPORATE_HR) are READ-ONLY except Ban / Unban!
+    if (isPortalUserRole(target.role)) {
+      const attemptedProfileOrRoleMutation =
+        (role !== undefined && String(role).toUpperCase() !== target.role) ||
+        fullName !== undefined ||
+        phone !== undefined ||
+        companyName !== undefined ||
+        agentTier !== undefined ||
+        newPassword !== undefined ||
+        adminPermissions !== undefined;
+
+      if (attemptedProfileOrRoleMutation) {
+        return ApiResponse.error(
+          res,
+          'Portal user profiles and roles cannot be modified. Only ban/unban moderation is permitted.',
+          403
+        );
+      }
+
+      if (accountStatus === undefined || !['ACTIVE', 'SUSPENDED'].includes(String(accountStatus).toUpperCase())) {
+        return ApiResponse.error(
+          res,
+          'Only account moderation status (ACTIVE or SUSPENDED) can be updated for portal users.',
+          400
+        );
+      }
+
+      const nextStatus = String(accountStatus).toUpperCase();
+      const updatedPortalUser = await prisma.$transaction(async (tx) => {
+        const u = await tx.user.update({
+          where: { id: userId },
+          data: { accountStatus: nextStatus },
+          select: SAFE_USER_SELECT,
+        });
+
+        if (nextStatus === 'SUSPENDED') {
+          await tx.refreshTokenSession.updateMany({
+            where: { userId, isRevoked: false },
+            data: { isRevoked: true, revokedAt: new Date(), revokedReason: 'ACCOUNT_BANNED' },
+          });
+        }
+
+        await tx.auditLog.create({
+          data: {
+            userId: req.user?.id || null,
+            action: nextStatus === 'SUSPENDED' ? 'PORTAL_USER_BANNED' : 'PORTAL_USER_UNBANNED',
+            details: {
+              targetUserId: userId,
+              targetEmail: target.email,
+              targetRole: target.role,
+              previousStatus: target.accountStatus,
+              newStatus: nextStatus,
+              reason: banReason ? String(banReason).trim() : null,
+            },
+          },
+        });
+
+        return u;
+      });
+
+      return ApiResponse.success(
+        res,
+        { user: formatAdminListUser(updatedPortalUser) },
+        nextStatus === 'SUSPENDED' ? 'Portal user banned successfully' : 'Portal user reactivated successfully'
+      );
+    }
+
+    // STAFF ACCOUNT (ADMIN, MANAGER, OPERATOR) UPDATE
+    const nextRole = role !== undefined ? String(role).toUpperCase() : target.role;
+    if (!isStaffRole(nextRole)) {
+      return ApiResponse.error(
+        res,
+        'Staff accounts can only be assigned ADMIN, MANAGER, or OPERATOR roles.',
+        400
+      );
+    }
+
+    const isSelf = req.user?.id === userId;
+    if (isSelf && accountStatus !== undefined && String(accountStatus).toUpperCase() === 'SUSPENDED') {
+      return ApiResponse.error(res, 'You cannot suspend your own active admin account.', 400);
+    }
+
+    let nextPermissionsJson = target.adminPermissionsJson;
+    if (resetPermissionsToRoleDefault) {
+      nextPermissionsJson = null;
+    } else if (adminPermissions !== undefined) {
+      nextPermissionsJson = adminPermissions === null ? null : normalizeAdminPermissions(adminPermissions, nextRole);
+    }
+
+    const effectiveNextPerms = resolveEffectiveAdminPermissions(nextRole, nextPermissionsJson);
+    if (isSelf && (!effectiveNextPerms?.users?.manage || !effectiveNextPerms?.users?.view)) {
+      return ApiResponse.error(
+        res,
+        'You cannot revoke your own Users & Roles management permission.',
+        400
+      );
+    }
 
     const updateData = {
-      ...(role !== undefined ? { role } : {}),
-      ...(accountStatus !== undefined ? { accountStatus } : {}),
-      ...(fullName !== undefined ? { fullName } : {}),
-      ...(phone !== undefined ? { phone } : {}),
-      ...(companyName !== undefined ? { companyName } : {}),
-      ...(agentTier !== undefined ? { agentTier } : {}),
+      role: nextRole,
+      adminPermissionsJson: nextPermissionsJson,
+      ...(accountStatus !== undefined && ['ACTIVE', 'SUSPENDED'].includes(String(accountStatus).toUpperCase())
+        ? { accountStatus: String(accountStatus).toUpperCase() }
+        : {}),
+      ...(fullName !== undefined && String(fullName).trim() ? { fullName: String(fullName).trim() } : {}),
+      ...(phone !== undefined ? { phone: phone ? String(phone).trim() : null } : {}),
     };
+
     if (newPassword && String(newPassword).trim().length >= 6) {
       updateData.passwordHash = await bcrypt.hash(String(newPassword).trim(), 10);
     }
 
-    const updated = await prisma.user.update({
-      where: { id: userId },
-      data: updateData,
+    const updatedStaff = await prisma.$transaction(async (tx) => {
+      const u = await tx.user.update({
+        where: { id: userId },
+        data: updateData,
+        select: SAFE_USER_SELECT,
+      });
+
+      if (updateData.accountStatus === 'SUSPENDED') {
+        await tx.refreshTokenSession.updateMany({
+          where: { userId, isRevoked: false },
+          data: { isRevoked: true, revokedAt: new Date(), revokedReason: 'STAFF_SUSPENDED' },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          userId: req.user?.id || null,
+          action: 'ADMIN_STAFF_UPDATED',
+          details: {
+            targetUserId: userId,
+            targetEmail: target.email,
+            previousRole: target.role,
+            newRole: u.role,
+            accountStatus: u.accountStatus,
+            hasCustomPermissions: Boolean(u.adminPermissionsJson),
+            permissions: effectiveNextPerms,
+          },
+        },
+      });
+
+      return u;
     });
 
-    await prisma.auditLog.create({
-      data: {
-        userId: req.user?.id || null,
-        action: 'ADMIN_USER_UPDATED',
-        details: { targetUserId: userId, role: updated.role, accountStatus: updated.accountStatus },
-      },
-    });
-
-    return ApiResponse.success(res, { user: updated }, 'User updated successfully');
+    return ApiResponse.success(
+      res,
+      { user: formatAdminListUser(updatedStaff) },
+      'Admin staff role and permissions updated successfully'
+    );
   } catch (err) {
     return ApiResponse.error(res, err.message, 400);
   }
+}
+
+async function moderatePortalUserStatus(req, res) {
+  const { action, reason } = req.body || {};
+  const mappedStatus =
+    String(action || '').toUpperCase() === 'BAN' || String(action || '').toUpperCase() === 'SUSPEND'
+      ? 'SUSPENDED'
+      : String(action || '').toUpperCase() === 'UNBAN' || String(action || '').toUpperCase() === 'ACTIVATE'
+        ? 'ACTIVE'
+        : req.body?.accountStatus;
+
+  req.body = {
+    accountStatus: mappedStatus,
+    banReason: reason || req.body?.banReason || null,
+  };
+  return updateUserByAdmin(req, res);
 }
 
 // ============================================================================
@@ -898,6 +1147,7 @@ module.exports = {
   listUsers,
   createUserByAdmin,
   updateUserByAdmin,
+  moderatePortalUserStatus,
   getPublicCountries,
   getPublicPurposeSchema,
   getApplicantAnswers,

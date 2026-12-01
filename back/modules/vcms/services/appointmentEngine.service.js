@@ -1,5 +1,6 @@
 const prisma = require('../../../config/db');
 const { nextBookingCode, buildUniqueSlotKey } = require('./codeGenerator.service');
+const { normalizeSearchQuery, buildApplicantSearchWhere } = require('../../../utils/search.util');
 
 async function recordAppointmentAudit(actorId, action, details, db = prisma) {
   try {
@@ -1213,29 +1214,51 @@ async function deleteSlot(slotId, actorId) {
 // ============================================================================
 
 async function listBookings({ countryId, providerId, status, search, monthKey } = {}) {
-  const where = {};
-  if (status && status !== 'ALL') where.status = status;
+  const andConditions = [];
+  if (status && status !== 'ALL') {
+    andConditions.push({ status });
+  }
   if (providerId && providerId !== 'ALL') {
-    where.OR = [{ providerId }, { timeSlot: { providerId } }];
+    andConditions.push({ OR: [{ providerId }, { timeSlot: { providerId } }] });
   }
   if (countryId && countryId !== 'ALL') {
-    where.timeSlot = { ...(where.timeSlot || {}), countryId };
+    andConditions.push({ timeSlot: { countryId } });
   }
   if (monthKey && monthKey !== 'ALL') {
-    where.timeSlot = { ...(where.timeSlot || {}), monthKey };
+    andConditions.push({ timeSlot: { monthKey } });
   }
-  if (search && String(search).trim()) {
-    const q = String(search).trim();
-    where.OR = [
-      { bookingCode: { contains: q } },
-      { user: { fullName: { contains: q } } },
-      { user: { email: { contains: q } } },
-      { dossier: { dossierNumber: { contains: q } } },
-      { groupBatch: { code: { contains: q } } },
-    ];
+  const { q, compact } = normalizeSearchQuery(search);
+  if (q) {
+    const applicantWhere = buildApplicantSearchWhere(q);
+    andConditions.push({
+      OR: [
+        { bookingCode: { contains: compact || q } },
+        { location: { contains: q } },
+        { user: { fullName: { contains: q } } },
+        { user: { email: { contains: q } } },
+        { user: { companyName: { contains: q } } },
+        { dossier: { dossierNumber: { contains: compact || q } } },
+        { groupBatch: { code: { contains: compact || q } } },
+        { groupBatch: { name: { contains: q } } },
+        { dossier: { applicants: { some: applicantWhere } } },
+        { groupBatch: { dossiers: { some: { applicants: { some: applicantWhere } } } } },
+      ],
+    });
   }
 
-  return prisma.appointment.findMany({
+  const where = andConditions.length > 0 ? { AND: andConditions } : {};
+
+  const applicantLiteSelect = {
+    id: true,
+    dossierId: true,
+    firstName: true,
+    lastName: true,
+    passportNumber: true,
+    familyRole: true,
+    displayOrder: true,
+  };
+
+  const rows = await prisma.appointment.findMany({
     where,
     orderBy: { createdAt: 'desc' },
     include: {
@@ -1256,16 +1279,59 @@ async function listBookings({ countryId, providerId, status, search, monthKey } 
           status: true,
           paymentStatus: true,
           country: { select: { id: true, code: true, nameEn: true, flagEmoji: true } },
+          applicants: {
+            select: applicantLiteSelect,
+            orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
+          },
         },
       },
       groupBatch: {
-        select: { id: true, code: true, name: true, portalType: true, status: true },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          portalType: true,
+          status: true,
+          dossiers: {
+            select: {
+              id: true,
+              dossierNumber: true,
+              applicants: {
+                select: applicantLiteSelect,
+                orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
+              },
+            },
+          },
+        },
       },
       notifications: {
         orderBy: { sentAt: 'desc' },
         take: 5,
       },
     },
+  });
+
+  return rows.map((b) => {
+    const seen = new Set();
+    const applicants = [];
+    const pushApps = (list) => {
+      for (const app of list || []) {
+        if (app?.id && !seen.has(app.id)) {
+          seen.add(app.id);
+          applicants.push(app);
+        }
+      }
+    };
+    pushApps(b.dossier?.applicants);
+    if (b.groupBatch && Array.isArray(b.groupBatch.dossiers)) {
+      for (const d of b.groupBatch.dossiers) {
+        pushApps(d?.applicants);
+      }
+    }
+    return {
+      ...b,
+      applicants,
+    };
   });
 }
 
@@ -1465,25 +1531,288 @@ async function adminRescheduleBooking(appointmentId, { newTimeSlotId, adminNotes
 }
 
 // ============================================================================
-// 5. CUSTOMER / PORTAL AVAILABLE SLOTS & NOTIFICATIONS
+// TIMEZONE-AWARE SLOT AVAILABILITY & STRICT BOOKING GUARDS (SINGLE SOURCE OF TRUTH)
 // ============================================================================
 
-async function getCustomerPublishedSlots({
+function parseTimeToMinutes(timeStr) {
+  if (!timeStr) return null;
+  const match = String(timeStr).trim().match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
+  if (!match) return null;
+  let hours = parseInt(match[1], 10);
+  const minutes = parseInt(match[2], 10);
+  const ampm = (match[3] || '').toUpperCase();
+  if (ampm === 'PM' && hours < 12) hours += 12;
+  if (ampm === 'AM' && hours === 12) hours = 0;
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+  return hours * 60 + minutes;
+}
+
+function getNowInTimezone(timezone = 'Asia/Baku', referenceDate = new Date()) {
+  const safeTz = timezone || 'Asia/Baku';
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: safeTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(referenceDate);
+  } catch {
+    parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Baku',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(referenceDate);
+  }
+
+  const map = {};
+  for (const p of parts) {
+    map[p.type] = p.value;
+  }
+  const hour = Number(map.hour === '24' ? 0 : map.hour || 0);
+  const minute = Number(map.minute || 0);
+  return {
+    dateStr: `${map.year}-${map.month}-${map.day}`,
+    minutes: hour * 60 + minute,
+  };
+}
+
+function resolveSlotDateStr(slot) {
+  if (slot?.slotDate && /^\d{4}-\d{2}-\d{2}$/.test(String(slot.slotDate))) {
+    return String(slot.slotDate);
+  }
+  if (!slot?.date) return '';
+  return new Date(slot.date).toISOString().slice(0, 10);
+}
+
+function isSlotStrictlyInFuture(slot, referenceDate = new Date()) {
+  const sDate = resolveSlotDateStr(slot);
+  if (!sDate) return false;
+  const tz = slot.timezone || slot.provider?.timezone || 'Asia/Baku';
+  const nowLocal = getNowInTimezone(tz, referenceDate);
+  if (sDate < nowLocal.dateStr) return false;
+  if (sDate > nowLocal.dateStr) return true;
+  const slotMinutes = parseTimeToMinutes(slot.startTime);
+  if (slotMinutes === null) return false;
+  return slotMinutes > nowLocal.minutes;
+}
+
+function isDateExcludedForSlot(slot, exceptions) {
+  if (!exceptions || exceptions.length === 0) return false;
+  const sDate = resolveSlotDateStr(slot);
+  for (const ex of exceptions) {
+    if (ex.excludedDate !== sDate) continue;
+    if (ex.countryId && slot.countryId !== ex.countryId) continue;
+    if (ex.providerId && slot.providerId !== ex.providerId) continue;
+    if (ex.scheduleId && slot.scheduleId !== ex.scheduleId) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Strictly validates that a TimeSlot is open, published, in the future, not excluded,
+ * and has enough remaining seats for neededSeats before booking inside a transaction.
+ */
+async function assertSlotBookableInTx(tx, slot, neededSeats = 1) {
+  if (!slot || !slot.isActive || slot.slotStatus !== 'AVAILABLE') {
+    const err = new Error(
+      'Selected appointment slot is not available for booking. Please select an open slot from the calendar.'
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (slot.scheduleId) {
+    const schedule =
+      slot.schedule ||
+      (await tx.appointmentSchedule.findUnique({
+        where: { id: slot.scheduleId },
+        select: { id: true, status: true },
+      }));
+    if (!schedule || schedule.status !== 'PUBLISHED') {
+      const err = new Error('Selected appointment schedule is not published for customer bookings.');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  if (!isSlotStrictlyInFuture(slot)) {
+    const err = new Error(
+      'Selected appointment date or time has already passed. Please choose an upcoming open slot.'
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const sDate = resolveSlotDateStr(slot);
+  if (sDate) {
+    const matchingExceptions = await tx.scheduleException.findMany({
+      where: {
+        excludedDate: sDate,
+        AND: [
+          slot.countryId ? { OR: [{ countryId: slot.countryId }, { countryId: null }] } : { countryId: null },
+          slot.providerId ? { OR: [{ providerId: slot.providerId }, { providerId: null }] } : { providerId: null },
+        ],
+      },
+      select: { id: true, excludedDate: true, countryId: true, providerId: true, scheduleId: true, reason: true },
+    });
+    if (isDateExcludedForSlot(slot, matchingExceptions)) {
+      const err = new Error(
+        'Selected appointment date is closed due to a consular holiday or schedule exception. Please pick another date.'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  const seatsRequired = Math.max(1, Number(neededSeats || 1));
+  const remaining = Number(slot.capacity || 0) - Number(slot.bookedCount || 0);
+  if (remaining < seatsRequired) {
+    const err = new Error(
+      `Selected time slot does not have enough capacity (Available: ${Math.max(0, remaining)}, Required: ${seatsRequired}).`
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  return true;
+}
+
+// ============================================================================
+// 5. CUSTOMER / PORTAL AVAILABLE SLOTS & DETERMINISTIC SINGLE-CHANNEL ROUTING
+// ============================================================================
+
+function inferStayCategoryFromLegacyCategory(visaCategory) {
+  if (!visaCategory) return null;
+  const hay = `${visaCategory.code || ''} ${visaCategory.nameEn || ''} ${visaCategory.nameAz || ''}`;
+  if (/(LONG|NATIONAL|WORK|STUDY|RESIDEN|FAMILY_REUN|TYPE[_\s-]?D|\bD\b|_D\b)/i.test(hay)) {
+    return 'LONG';
+  }
+  return 'SHORT';
+}
+
+/**
+ * Deterministically resolves the SINGLE designated AppointmentProvider (either
+ * VISA_APPLICATION_CENTRE or EMBASSY — never both) for a given dossier / visaType / visaPurpose.
+ *
+ * Priority order:
+ *  1. Explicit Purpose mapping (ProviderVisaPurpose)
+ *  2. Explicit VisaType mapping (ProviderVisaType)
+ *  3. Consular stayCategory rule (LONG -> EMBASSY; SHORT/TRANSIT -> VISA_APPLICATION_CENTRE,
+ *     falling back to the country's only available channel if the preferred channel does not exist)
+ *  4. Deterministic single-winner tie-breaker (isDefault -> stayCategory -> isPrimary -> published schedule)
+ */
+async function resolveDesignatedProviderForVisa({
+  dossierId,
   countryId,
   visaTypeId,
   visaPurposeId,
   applicantCountryCode = 'AZ',
-  monthKey,
-  groupSize = 1,
 } = {}) {
-  // 1. Dynamically resolve which AppointmentProvider(s) serve this country + visaType (+ purpose)
+  let effectiveCountryId = countryId || null;
+  let effectiveVisaTypeId = visaTypeId || null;
+  let effectiveVisaPurposeId = visaPurposeId || null;
+  let effectiveStayCategory = null;
+  let legacyVisaCategory = null;
+
+  // Step 1: Hydrate context from Dossier if dossierId is supplied
+  if (dossierId) {
+    const dossier = await prisma.dossier.findUnique({
+      where: { id: dossierId },
+      select: {
+        id: true,
+        countryId: true,
+        visaTypeId: true,
+        visaPurposeId: true,
+        visaCategoryId: true,
+        visaCategory: { select: { id: true, code: true, nameEn: true, nameAz: true } },
+        visaType: { select: { id: true, stayCategory: true, code: true, nameEn: true } },
+        visaPurpose: {
+          select: {
+            id: true,
+            visaTypeId: true,
+            visaType: { select: { id: true, stayCategory: true, code: true, nameEn: true } },
+          },
+        },
+      },
+    });
+    if (dossier) {
+      if (!effectiveCountryId) effectiveCountryId = dossier.countryId || null;
+      if (!effectiveVisaPurposeId) effectiveVisaPurposeId = dossier.visaPurposeId || null;
+      if (!effectiveVisaTypeId) {
+        effectiveVisaTypeId = dossier.visaTypeId || dossier.visaPurpose?.visaTypeId || null;
+      }
+      if (dossier.visaType?.stayCategory) {
+        effectiveStayCategory = dossier.visaType.stayCategory;
+      } else if (dossier.visaPurpose?.visaType?.stayCategory) {
+        effectiveStayCategory = dossier.visaPurpose.visaType.stayCategory;
+      }
+      legacyVisaCategory = dossier.visaCategory || null;
+
+      // Legacy dossier fallback (visaTypeId & visaPurposeId both null -> match legacyVisaCategoryId)
+      if (!effectiveVisaPurposeId && !effectiveVisaTypeId && dossier.visaCategoryId) {
+        const matchedPurpose = await prisma.visaPurpose.findFirst({
+          where: {
+            legacyVisaCategoryId: dossier.visaCategoryId,
+            ...(effectiveCountryId ? { visaType: { countryId: effectiveCountryId } } : {}),
+          },
+          include: { visaType: true },
+          orderBy: { displayOrder: 'asc' },
+        });
+        if (matchedPurpose) {
+          effectiveVisaPurposeId = matchedPurpose.id;
+          effectiveVisaTypeId = matchedPurpose.visaTypeId;
+          effectiveStayCategory = matchedPurpose.visaType?.stayCategory || null;
+        }
+      }
+    }
+  }
+
+  // Step 2: If visaPurposeId is present without visaTypeId / stayCategory, resolve parent VisaType
+  if (effectiveVisaPurposeId && (!effectiveVisaTypeId || !effectiveStayCategory || !effectiveCountryId)) {
+    const purposeRow = await prisma.visaPurpose.findUnique({
+      where: { id: effectiveVisaPurposeId },
+      include: { visaType: true },
+    });
+    if (purposeRow) {
+      if (!effectiveVisaTypeId) effectiveVisaTypeId = purposeRow.visaTypeId;
+      if (!effectiveStayCategory) effectiveStayCategory = purposeRow.visaType?.stayCategory || null;
+      if (!effectiveCountryId) effectiveCountryId = purposeRow.visaType?.countryId || null;
+    }
+  }
+
+  // Step 3: If visaTypeId is present without stayCategory / countryId, resolve VisaType
+  if (effectiveVisaTypeId && (!effectiveStayCategory || !effectiveCountryId)) {
+    const vtRow = await prisma.visaType.findUnique({
+      where: { id: effectiveVisaTypeId },
+      select: { id: true, countryId: true, stayCategory: true },
+    });
+    if (vtRow) {
+      if (!effectiveStayCategory) effectiveStayCategory = vtRow.stayCategory || null;
+      if (!effectiveCountryId) effectiveCountryId = vtRow.countryId || null;
+    }
+  }
+
+  // Step 4: Fallback stayCategory heuristic for legacy dossiers with only VisaCategory
+  if (!effectiveStayCategory && legacyVisaCategory) {
+    effectiveStayCategory = inferStayCategoryFromLegacyCategory(legacyVisaCategory);
+  }
+
   const providerWhere = {
     status: 'ACTIVE',
-    ...(countryId ? { countryId } : {}),
+    ...(effectiveCountryId ? { countryId: effectiveCountryId } : {}),
     ...(applicantCountryCode ? { applicantCountryCode: String(applicantCountryCode).toUpperCase() } : {}),
   };
 
-  let providers = await prisma.appointmentProvider.findMany({
+  const allCountryProviders = await prisma.appointmentProvider.findMany({
     where: providerWhere,
     include: {
       country: true,
@@ -1492,73 +1821,320 @@ async function getCustomerPublishedSlots({
       servedVisaTypes: { where: { isActive: true }, include: { visaType: true } },
       servedPurposes: { where: { isActive: true }, include: { visaPurpose: true } },
     },
+    orderBy: [{ providerType: 'desc' }, { displayName: 'asc' }],
   });
 
-  if (visaPurposeId) {
-    const purposeSpecific = providers.filter((p) =>
-      p.servedPurposes.some((sp) => sp.visaPurposeId === visaPurposeId)
+  const isScopedQuery = Boolean(dossierId || effectiveVisaTypeId || effectiveVisaPurposeId || effectiveStayCategory);
+
+  const resolvedContext = {
+    countryId: effectiveCountryId,
+    visaTypeId: effectiveVisaTypeId,
+    visaPurposeId: effectiveVisaPurposeId,
+    stayCategory: effectiveStayCategory,
+  };
+
+  if (allCountryProviders.length === 0) {
+    return {
+      designatedProvider: null,
+      allCountryProviders: [],
+      routingReason: 'NO_ACTIVE_PROVIDER',
+      isScopedQuery,
+      resolvedContext,
+    };
+  }
+
+  if (!isScopedQuery) {
+    return {
+      designatedProvider: allCountryProviders[0],
+      allCountryProviders,
+      routingReason: 'UNSCOPED_COUNTRY_QUERY',
+      isScopedQuery: false,
+      resolvedContext,
+    };
+  }
+
+  // 4-Tier Deterministic Channel Resolution
+  let candidates = [];
+  let routingReason = 'PRIMARY_FALLBACK';
+
+  // Tier 1: Explicit Purpose Mapping (overrides VisaType default when configured)
+  if (effectiveVisaPurposeId) {
+    const purposeMatches = allCountryProviders.filter((p) =>
+      p.servedPurposes.some((sp) => sp.visaPurposeId === effectiveVisaPurposeId)
     );
-    if (purposeSpecific.length > 0) {
-      providers = purposeSpecific;
+    if (purposeMatches.length > 0) {
+      candidates = purposeMatches;
+      routingReason = 'PURPOSE_MAPPING';
     }
   }
 
-  if (visaTypeId) {
-    const typeSpecific = providers.filter((p) =>
-      p.servedVisaTypes.some((svt) => svt.visaTypeId === visaTypeId)
+  // Tier 2: Explicit VisaType Mapping
+  if (candidates.length === 0 && effectiveVisaTypeId) {
+    const typeMatches = allCountryProviders.filter((p) =>
+      p.servedVisaTypes.some((svt) => svt.visaTypeId === effectiveVisaTypeId)
     );
-    if (typeSpecific.length > 0) {
-      providers = typeSpecific;
+    if (typeMatches.length > 0) {
+      candidates = typeMatches;
+      routingReason = 'VISA_TYPE_MAPPING';
     }
+  }
+
+  // Tier 3: Consular Stay Category Default (LONG -> EMBASSY; SHORT/TRANSIT -> VAC)
+  const preferredChannelType =
+    String(effectiveStayCategory || '').toUpperCase() === 'LONG' ? 'EMBASSY' : 'VISA_APPLICATION_CENTRE';
+
+  if (candidates.length === 0) {
+    const channelMatches = allCountryProviders.filter((p) => p.providerType === preferredChannelType);
+    if (channelMatches.length > 0) {
+      candidates = channelMatches;
+      routingReason = 'STAY_CATEGORY_DEFAULT';
+    } else {
+      // Country has only the opposite channel configured (e.g., Embassy-only country for Short Stay)
+      candidates = [...allCountryProviders];
+      routingReason = 'SINGLE_CHANNEL_COUNTRY_FALLBACK';
+    }
+  }
+
+  // Tier 4: Deterministic Single Winner Tie-Breaker (guarantee STRICTLY ONE provider)
+  let designatedProvider = candidates[0];
+  if (candidates.length > 1) {
+    let pool = [...candidates];
+
+    // 4a. Prefer provider explicitly flagged isDefault for this visaTypeId
+    if (effectiveVisaTypeId) {
+      const defaultMapped = pool.filter((p) =>
+        p.servedVisaTypes.some((svt) => svt.visaTypeId === effectiveVisaTypeId && svt.isDefault)
+      );
+      if (defaultMapped.length > 0) pool = defaultMapped;
+    }
+
+    // 4b. Prefer matching stayCategory channel (avoid mixing EMBASSY and VAC)
+    if (pool.length > 1 && effectiveStayCategory) {
+      const byStay = pool.filter((p) => p.providerType === preferredChannelType);
+      if (byStay.length > 0) pool = byStay;
+    }
+
+    // 4c. Prefer primary office flag
+    if (pool.length > 1) {
+      const primaries = pool.filter(
+        (p) => Boolean(p.visaApplicationCentre?.isPrimary) || Boolean(p.embassy?.isPrimary)
+      );
+      if (primaries.length > 0) pool = primaries;
+    }
+
+    // 4d. Prefer provider with a PUBLISHED schedule for this visaType / purpose
+    if (pool.length > 1) {
+      const publishedSchedules = await prisma.appointmentSchedule.findMany({
+        where: {
+          providerId: { in: pool.map((p) => p.id) },
+          status: 'PUBLISHED',
+          ...(effectiveVisaTypeId ? { visaTypeId: effectiveVisaTypeId } : {}),
+        },
+        select: { providerId: true, visaPurposeId: true },
+      });
+      if (publishedSchedules.length > 0) {
+        const exactPurposeSch = effectiveVisaPurposeId
+          ? publishedSchedules.find((s) => s.visaPurposeId === effectiveVisaPurposeId)
+          : null;
+        const winId = (exactPurposeSch || publishedSchedules[0]).providerId;
+        const matched = pool.find((p) => p.id === winId);
+        if (matched) pool = [matched];
+      }
+    }
+
+    designatedProvider = pool[0];
+  }
+
+  return {
+    designatedProvider,
+    allCountryProviders,
+    routingReason,
+    isScopedQuery: true,
+    resolvedContext,
+  };
+}
+
+async function getCustomerPublishedSlots({
+  dossierId,
+  countryId,
+  visaTypeId,
+  visaPurposeId,
+  providerId,
+  applicantCountryCode = 'AZ',
+  monthKey,
+  groupSize = 1,
+} = {}) {
+  const minSeats = Math.max(1, Number(groupSize || 1));
+  const serverToday = getNowInTimezone('Asia/Baku').dateStr;
+
+  // 1. Deterministically resolve the SINGLE designated AppointmentProvider (VAC or Embassy)
+  const resolution = await resolveDesignatedProviderForVisa({
+    dossierId,
+    countryId,
+    visaTypeId,
+    visaPurposeId,
+    applicantCountryCode,
+  });
+
+  const {
+    designatedProvider,
+    allCountryProviders,
+    routingReason,
+    isScopedQuery,
+    resolvedContext,
+  } = resolution;
+
+  const effectiveCountryId = resolvedContext.countryId || countryId || null;
+  const effectiveVisaTypeId = resolvedContext.visaTypeId || visaTypeId || null;
+  const effectiveVisaPurposeId = resolvedContext.visaPurposeId || visaPurposeId || null;
+
+  // When scoped by dossier/visaType/visaPurpose, strictly lock to the SINGLE designated provider
+  const providers = isScopedQuery
+    ? designatedProvider
+      ? [designatedProvider]
+      : []
+    : allCountryProviders;
+
+  // Never leak orphan legacy slots if a country/visa has no active configured provider
+  if ((effectiveCountryId || isScopedQuery) && providers.length === 0) {
+    return {
+      designatedProvider: null,
+      routingReason,
+      resolvedContext,
+      providers: [],
+      slots: [],
+      availableDates: [],
+      availableMonths: [],
+      serverToday,
+    };
   }
 
   const providerIds = providers.map((p) => p.id);
-  const todayStr = new Date().toISOString().slice(0, 10);
 
-  // 2. Query ONLY PUBLISHED / AVAILABLE slots (never DRAFT, BLOCKED, or CLOSED!)
+  // 2. Query ONLY PUBLISHED / AVAILABLE slots strictly scoped to resolved provider(s)
+  const andClauses = [
+    {
+      OR: [
+        { scheduleId: null },
+        { schedule: { status: 'PUBLISHED' } },
+      ],
+    },
+  ];
+  if (effectiveVisaTypeId) {
+    andClauses.push({ OR: [{ visaTypeId: effectiveVisaTypeId }, { visaTypeId: null }] });
+  }
+  if (effectiveVisaPurposeId) {
+    andClauses.push({ OR: [{ visaPurposeId: effectiveVisaPurposeId }, { visaPurposeId: null }] });
+  }
+
   const slotWhere = {
     isActive: true,
     slotStatus: 'AVAILABLE',
     ...(monthKey ? { monthKey } : {}),
-    ...(countryId ? { countryId } : {}),
+    ...(effectiveCountryId ? { countryId: effectiveCountryId } : {}),
     ...(providerIds.length > 0 ? { providerId: { in: providerIds } } : {}),
-    ...(visaTypeId ? { OR: [{ visaTypeId }, { visaTypeId: null }] } : {}),
-    OR: [
-      { scheduleId: null },
-      { schedule: { status: 'PUBLISHED' } },
+    AND: andClauses,
+  };
+
+  const exceptionWhere = {
+    excludedDate: { gte: serverToday },
+    ...(monthKey ? { monthKey } : {}),
+    AND: [
+      effectiveCountryId ? { OR: [{ countryId: effectiveCountryId }, { countryId: null }] } : {},
+      providerIds.length > 0 ? { OR: [{ providerId: { in: providerIds } }, { providerId: null }] } : {},
     ],
   };
 
-  const rawSlots = await prisma.timeSlot.findMany({
-    where: slotWhere,
-    orderBy: [{ slotDate: 'asc' }, { date: 'asc' }, { startTime: 'asc' }],
-    include: {
-      provider: {
-        include: {
-          embassy: true,
-          visaApplicationCentre: true,
+  const [rawSlots, exceptions] = await Promise.all([
+    prisma.timeSlot.findMany({
+      where: slotWhere,
+      include: {
+        provider: {
+          include: {
+            embassy: true,
+            visaApplicationCentre: true,
+          },
         },
+        visaType: true,
+        visaPurpose: true,
       },
-      visaType: true,
-      visaPurpose: true,
-    },
+    }),
+    prisma.scheduleException.findMany({
+      where: exceptionWhere,
+      select: { id: true, excludedDate: true, countryId: true, providerId: true, scheduleId: true, reason: true },
+    }),
+  ]);
+
+  const nowRef = new Date();
+
+  // 3. Strictly filter out past dates, today's already-passed times, excluded holidays, and full/under-capacity slots
+  const allEligibleOpenSlots = rawSlots
+    .filter((s) => {
+      if (s.capacity - s.bookedCount < minSeats) return false;
+      if (!isSlotStrictlyInFuture(s, nowRef)) return false;
+      if (isDateExcludedForSlot(s, exceptions)) return false;
+      return true;
+    })
+    .map((s) => {
+      const sDate = resolveSlotDateStr(s);
+      return {
+        ...s,
+        slotDate: sDate,
+        availableCapacity: Math.max(0, s.capacity - s.bookedCount),
+        isFull: false,
+      };
+    })
+    .sort((a, b) => {
+      if (a.slotDate !== b.slotDate) return a.slotDate.localeCompare(b.slotDate);
+      const ma = parseTimeToMinutes(a.startTime) ?? 0;
+      const mb = parseTimeToMinutes(b.startTime) ?? 0;
+      return ma - mb;
+    });
+
+  // 4. Annotate each provider with its real open slot & open date counts
+  const enrichedProviders = providers.map((p) => {
+    const pSlots = allEligibleOpenSlots.filter((s) => s.providerId === p.id);
+    const pDates = new Set(pSlots.map((s) => s.slotDate));
+    return {
+      ...p,
+      openSlotsCount: pSlots.length,
+      openDatesCount: pDates.size,
+    };
   });
 
-  const minSeats = Math.max(1, Number(groupSize || 1));
-  const availableSlots = rawSlots
-    .filter((s) => {
-      const sDate = s.slotDate || new Date(s.date).toISOString().slice(0, 10);
-      return sDate >= todayStr && s.capacity - s.bookedCount >= minSeats;
-    })
-    .map((s) => ({
-      ...s,
-      availableCapacity: Math.max(0, s.capacity - s.bookedCount),
-      isFull: s.bookedCount >= s.capacity,
-    }));
+  const enrichedDesignated = isScopedQuery ? enrichedProviders[0] || null : enrichedProviders[0] || null;
+
+  // 5. Enforce providerId scoping (if caller explicitly requests a non-designated providerId, return empty slots)
+  const slots = providerId
+    ? allEligibleOpenSlots.filter((s) => s.providerId === providerId)
+    : allEligibleOpenSlots;
+
+  const dateMap = new Map();
+  const monthSet = new Set();
+  for (const s of slots) {
+    const dKey = s.slotDate;
+    monthSet.add(dKey.slice(0, 7));
+    if (!dateMap.has(dKey)) {
+      dateMap.set(dKey, {
+        date: dKey,
+        openSlotsCount: 0,
+        totalAvailableSeats: 0,
+      });
+    }
+    const entry = dateMap.get(dKey);
+    entry.openSlotsCount += 1;
+    entry.totalAvailableSeats += s.availableCapacity;
+  }
 
   return {
-    providers,
-    slots: availableSlots,
+    designatedProvider: enrichedDesignated,
+    routingReason,
+    resolvedContext,
+    providers: enrichedProviders,
+    slots,
+    availableDates: Array.from(dateMap.values()),
+    availableMonths: Array.from(monthSet).sort(),
+    serverToday,
   };
 }
 
@@ -1607,7 +2183,14 @@ module.exports = {
   updateBookingStatus,
   adminRescheduleBooking,
   getCustomerPublishedSlots,
+  resolveDesignatedProviderForVisa,
   listUserAppointmentNotifications,
   markAppointmentNotificationRead,
   nextBookingCode,
+  parseTimeToMinutes,
+  getNowInTimezone,
+  resolveSlotDateStr,
+  isSlotStrictlyInFuture,
+  isDateExcludedForSlot,
+  assertSlotBookableInTx,
 };

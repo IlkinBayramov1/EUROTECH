@@ -88,8 +88,8 @@ export function useApplicantPermissions(): ApplicantPermissions {
       canSwitchApplicants: true,
       canBookAppointment: true,
       showFinancials: false,
-      backUrl: '/client',
-      backLabel: '← Back to Client Portal',
+      backUrl: '/client/application',
+      backLabel: 'Back to Applications',
       portalBadgeText: 'Individual Visa Dossier',
     };
   }, [user, searchParams, location.pathname]);

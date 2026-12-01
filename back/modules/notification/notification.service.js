@@ -154,12 +154,64 @@ async function sendPasswordResetNotification(email, fullName, rawToken) {
   });
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function sendAdditionalDocumentRequestNotification({
+  email,
+  fullName,
+  applicantName,
+  dossierNumber,
+  documentTitle,
+  documentDescription,
+  isMandatory = true,
+  dueDate = null,
+  portalLink = '',
+}) {
+  const customerAppUrl = process.env.PORTAL_URL || process.env.CUSTOMER_APP_URL || 'http://localhost:5173';
+  const resolvedLink = portalLink
+    ? portalLink.startsWith('http')
+      ? portalLink
+      : `${customerAppUrl}${portalLink}`
+    : `${customerAppUrl}/client/documents`;
+
+  const dueDateStr = dueDate ? new Date(dueDate).toISOString().split('T')[0] : '';
+  const dueDateBlock = dueDateStr
+    ? `<div class="due">Son tarix: ${escapeHtml(dueDateStr)}</div>`
+    : '';
+
+  const html = loadTemplate('additionalDocumentRequest', {
+    fullName: escapeHtml(fullName || 'Müştəri'),
+    applicantName: escapeHtml(applicantName || fullName || 'Applicant'),
+    dossierNumber: escapeHtml(dossierNumber || ''),
+    documentTitle: escapeHtml(documentTitle || 'Additional Document'),
+    documentDescription: escapeHtml(documentDescription || ''),
+    priorityLabel: isMandatory ? 'Məcburi / Mandatory' : 'Əlavə / Optional',
+    dueDateBlock,
+    portalLink: escapeHtml(resolvedLink),
+  });
+
+  return sendEmail({
+    to: email,
+    subject: `EuroTech Əlavə Sənəd Tələbi (${dossierNumber}) — ${documentTitle}`,
+    html,
+    templateName: 'additionalDocumentRequest',
+  });
+}
+
 module.exports = {
   sendOtpNotification,
   sendSetPasswordNotification,
   sendPasswordResetNotification,
   sendDossierSubmittedNotification,
   sendDocumentCorrectionNotification,
+  sendAdditionalDocumentRequestNotification,
   sendDecisionNotification,
   sendAppointmentConfirmedNotification,
   sendCorporateExpiryRadarNotification,

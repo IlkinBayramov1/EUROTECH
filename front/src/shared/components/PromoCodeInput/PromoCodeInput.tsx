@@ -8,6 +8,7 @@ interface PromoCodeInputProps {
   groupBatchId?: string | null;
   invoiceId?: string | null;
   cartItems?: Array<{ serviceType: string; applicantId?: string }>;
+  upgradePackageId?: string | null;
   grossAmountEur: number;
   displayCurrency?: 'EUR' | 'AZN';
   exchangeRate?: number;
@@ -23,6 +24,7 @@ export default function PromoCodeInput({
   groupBatchId,
   invoiceId,
   cartItems,
+  upgradePackageId,
   grossAmountEur,
   displayCurrency = 'EUR',
   exchangeRate = 1.85,
@@ -60,6 +62,7 @@ export default function PromoCodeInput({
         invoiceId: invoiceId || null,
         scope: targetType,
         cartItems: cartItems && cartItems.length > 0 ? cartItems : undefined,
+        upgradePackageId: upgradePackageId || undefined,
       });
       onPromoChange(result);
       setInputCode(result.promo.code);

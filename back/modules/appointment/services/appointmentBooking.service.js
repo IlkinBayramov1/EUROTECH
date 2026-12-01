@@ -1,5 +1,32 @@
 const prisma = require('../../../config/db');
 const { nextBookingCode } = require('../../vcms/services/codeGenerator.service');
+const {
+  isSlotStrictlyInFuture,
+  assertSlotBookableInTx,
+  resolveDesignatedProviderForVisa,
+  parseTimeToMinutes,
+  resolveSlotDateStr,
+} = require('../../vcms/services/appointmentEngine.service');
+
+async function assertSlotMatchesDossierChannel(dossierId, slot) {
+  if (!dossierId || !slot) return;
+  const resolution = await resolveDesignatedProviderForVisa({ dossierId });
+  const { designatedProvider, resolvedContext } = resolution;
+
+  if (resolvedContext?.countryId && slot.countryId && slot.countryId !== resolvedContext.countryId) {
+    const err = new Error('Selected appointment slot belongs to a different destination country.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (designatedProvider && slot.providerId && slot.providerId !== designatedProvider.id) {
+    const err = new Error(
+      `Selected appointment slot does not belong to the designated consular facility (${designatedProvider.displayName}).`
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+}
 
 function parseSlotDateTime(dateObj, timeStr) {
   const d = new Date(dateObj);
@@ -122,33 +149,38 @@ async function getAvailableSlots({ date, location, countryId, visaTypeId, provid
 
   const minSeats = Math.max(1, Number(groupSize || 1));
 
-  // Filter out any slot whose scheduled hour/minute has already passed or lacks capacity
-  const activeSlots = slots.filter((slot) => {
-    const slotFullDateTime = parseSlotDateTime(slot.date, slot.startTime);
-    return slotFullDateTime > now && slot.capacity - slot.bookedCount >= minSeats;
-  });
+  // Filter out any slot whose scheduled date/time has already passed or lacks capacity
+  const nowRef = new Date();
+  const activeSlots = slots
+    .filter((slot) => {
+      if (slot.capacity - slot.bookedCount < minSeats) return false;
+      return isSlotStrictlyInFuture(slot, nowRef);
+    })
+    .sort((a, b) => {
+      const da = resolveSlotDateStr(a);
+      const db = resolveSlotDateStr(b);
+      if (da !== db) return da.localeCompare(db);
+      return (parseTimeToMinutes(a.startTime) ?? 0) - (parseTimeToMinutes(b.startTime) ?? 0);
+    });
 
   return activeSlots.map((slot) => ({
     ...slot,
+    slotDate: resolveSlotDateStr(slot),
     availableCapacity: Math.max(0, slot.capacity - slot.bookedCount),
-    isFull: slot.bookedCount >= slot.capacity,
+    isFull: false,
   }));
 }
 
 async function bookAppointment({ userId, dossierId, groupBatchId, timeSlotId, location, notes, groupSize = 1 }) {
   return await prisma.$transaction(async (tx) => {
-    const slot = await tx.timeSlot.findUnique({ where: { id: timeSlotId } });
-    if (!slot || !slot.isActive || ['DRAFT', 'BLOCKED', 'CLOSED'].includes(slot.slotStatus)) {
-      const error = new Error('Selected time slot is not available');
-      error.statusCode = 400;
-      throw error;
-    }
-
+    const slot = await tx.timeSlot.findUnique({
+      where: { id: timeSlotId },
+      include: { schedule: true, provider: true },
+    });
     const neededSeats = Math.max(1, Number(groupSize || 1));
-    if (slot.bookedCount + neededSeats > slot.capacity) {
-      const error = new Error('Selected time slot is fully booked');
-      error.statusCode = 400;
-      throw error;
+    await assertSlotBookableInTx(tx, slot, neededSeats);
+    if (dossierId) {
+      await assertSlotMatchesDossierChannel(dossierId, slot);
     }
 
     const bookingCode = await nextBookingCode(tx);
@@ -227,16 +259,13 @@ async function rescheduleAppointment({ appointmentId, newTimeSlotId, currentUser
     }
 
     const neededSeats = Math.max(1, Number(appointment.groupSize || 1));
-    const newSlot = await tx.timeSlot.findUnique({ where: { id: newTimeSlotId } });
-    if (
-      !newSlot ||
-      !newSlot.isActive ||
-      ['DRAFT', 'BLOCKED', 'CLOSED'].includes(newSlot.slotStatus) ||
-      newSlot.bookedCount + neededSeats > newSlot.capacity
-    ) {
-      const error = new Error('New time slot is not available or fully booked');
-      error.statusCode = 400;
-      throw error;
+    const newSlot = await tx.timeSlot.findUnique({
+      where: { id: newTimeSlotId },
+      include: { schedule: true, provider: true },
+    });
+    await assertSlotBookableInTx(tx, newSlot, neededSeats);
+    if (appointment.dossierId) {
+      await assertSlotMatchesDossierChannel(appointment.dossierId, newSlot);
     }
 
     // Decrement old slot count

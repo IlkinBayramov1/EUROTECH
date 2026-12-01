@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font-family: Arial, sans-serif; background-color: #f4f6f8; margin: 0; padding: 20px; color: #0f172a; }
+    .container { background-color: #ffffff; padding: 30px; border-radius: 10px; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; }
+    .header { font-size: 20px; font-weight: bold; color: #1d4ed8; margin-bottom: 18px; }
+    .meta { font-size: 13px; color: #475569; margin-bottom: 14px; }
+    .box { background-color: #fffbeb; border-left: 4px solid #d97706; padding: 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+    .box-title { font-size: 16px; font-weight: bold; color: #92400e; margin: 0 0 8px; }
+    .box-desc { font-size: 14px; color: #334155; line-height: 1.55; margin: 0; white-space: pre-line; }
+    .due { margin-top: 10px; font-size: 13px; color: #b45309; font-weight: bold; }
+    .cta { display: inline-block; margin-top: 18px; padding: 11px 22px; background-color: #2563eb; color: #ffffff; text-decoration: none; border-radius: 7px; font-weight: bold; font-size: 14px; }
+    .footer { font-size: 12px; color: #64748b; margin-top: 28px; border-top: 1px solid #e2e8f0; padding-top: 14px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">EUROTECH SERVICES — Əlavə Sənəd Tələbi</div>
+    <p>Hörmətli <strong>{{fullName}}</strong>,</p>
+    <p class="meta">
+      Dosye Nömrəsi: <strong>{{dossierNumber}}</strong> · Müraciətçi: <strong>{{applicantName}}</strong>
+    </p>
+    <p>Viza müraciətinizin icrası zamanı konsulluq tələblərinə uyğun olaraq aşağıdakı əlavə sənədin təqdim edilməsi tələb olunur:</p>
+    <div class="box">
+      <div class="box-title">{{documentTitle}} ({{priorityLabel}})</div>
+      <p class="box-desc">{{documentDescription}}</p>
+      {{dueDateBlock}}
+    </div>
+    <p>Zəhmət olmasa portal hesabınıza daxil olaraq tələb olunan sənədi müvafiq müraciətçinin sənədlər bölməsinə yükləyin.</p>
+    <a class="cta" href="{{portalLink}}">Portala Daxil Ol və Sənəd Yüklə</a>
+    <div class="footer">
+      &copy; 2026 EuroTech Services Kft. Budapeşt & Bakı. Bütün hüquqlar qorunur.
+    </div>
+  </div>
+</body>
+</html>

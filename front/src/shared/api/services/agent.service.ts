@@ -1,9 +1,14 @@
 import { apiClient } from '../client';
 import { storage } from '../../utils/storage';
+import type { DashboardRange } from '@/shared/types/admin.types';
+import type { AgentDashboardAnalytics, AgentGroupStageFilter } from '@/shared/types/agent.types';
 
 export interface CreateGroupPayload {
   name: string;
   destination: string;
+  countryId?: string;
+  visaTypeId?: string;
+  visaPurposeId?: string;
   travelDate: string;
   duration?: string;
   projectReason?: string;
@@ -12,6 +17,8 @@ export interface CreateGroupPayload {
   paymentMethod?: string;
   appointmentDate?: string;
   appointmentTime?: string;
+  timeSlotId?: string;
+  visaCenter?: string;
   applicants?: Array<{
     firstName?: string;
     lastName?: string;
@@ -43,6 +50,16 @@ const getAuthToken = (): string | null => {
 };
 
 export const agentService = {
+  getAnalytics: (params?: { range?: DashboardRange; groupStatus?: AgentGroupStageFilter }) => {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    if (params?.groupStatus && params.groupStatus !== 'ALL') qs.set('groupStatus', params.groupStatus);
+    const queryStr = qs.toString();
+    return apiClient.get<{ data?: { analytics: AgentDashboardAnalytics }; analytics?: AgentDashboardAnalytics }>(
+      `/agent/analytics${queryStr ? `?${queryStr}` : ''}`
+    );
+  },
+
   createGroup: (payload: CreateGroupPayload) => apiClient.post('/agent/groups', payload),
 
   getGroups: () => apiClient.get('/agent/groups'),

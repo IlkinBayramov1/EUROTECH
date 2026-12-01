@@ -39,8 +39,8 @@ async function generateDelegationLink(req, res, next) {
 
 async function getDelegationProfile(req, res, next) {
   try {
-    const { token } = req.query;
-    const profile = await corporateService.getDelegationProfile(token);
+    const { token, batchId } = req.query;
+    const profile = await corporateService.getDelegationProfile(token, batchId || null);
     return ApiResponse.success(res, { profile }, 'Delegation profile retrieved');
   } catch (error) {
     return ApiResponse.error(res, error.message, error.statusCode || 400);
@@ -232,11 +232,35 @@ async function getDashboardStats(req, res, next) {
   }
 }
 
+async function getCorporateAnalytics(req, res, next) {
+  try {
+    const { range = '30D', batchStatus = 'ALL' } = req.query || {};
+    const analytics = await corporateService.getCorporateExecutiveAnalytics(req.user.id, {
+      range,
+      batchStatus,
+    });
+    return ApiResponse.success(res, { analytics }, 'Corporate executive analytics retrieved successfully');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
+async function getBatchById(req, res, next) {
+  try {
+    const isStaff = ['ADMIN', 'MANAGER', 'OPERATOR'].includes(req.user.role);
+    const batch = await corporateService.getCorporateBatchById(req.params.batchId, req.user.id, isStaff);
+    return ApiResponse.success(res, { batch }, 'Corporate batch retrieved successfully');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
 async function submitDelegationForm(req, res, next) {
   try {
-    const { token, passportNumber, dob, passportExpiry, phone, vcmsAnswers, formDataJson } = req.body;
+    const { token, batchId, passportNumber, dob, passportExpiry, phone, vcmsAnswers, formDataJson } = req.body;
     const result = await corporateService.submitDelegationForm({
       token,
+      batchId: batchId || null,
       passportNumber,
       dob,
       passportExpiry,
@@ -245,6 +269,31 @@ async function submitDelegationForm(req, res, next) {
       formDataJson,
     });
     return ApiResponse.success(res, result, 'Employee delegation form submitted successfully');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
+async function uploadDelegationDocument(req, res, next) {
+  try {
+    const {
+      token,
+      batchId,
+      requiredDocumentType,
+      purposeDocumentConfigId,
+      globalDocumentCode,
+      additionalDocumentRequestId,
+    } = req.body || {};
+    const result = await corporateService.uploadDelegationDocument({
+      token: token || req.query?.token,
+      batchId: batchId || req.query?.batchId || null,
+      requiredDocumentType,
+      purposeDocumentConfigId,
+      globalDocumentCode,
+      additionalDocumentRequestId,
+      file: req.file,
+    });
+    return ApiResponse.success(res, result, 'Document uploaded successfully', 201);
   } catch (error) {
     return ApiResponse.error(res, error.message, error.statusCode || 400);
   }
@@ -341,8 +390,10 @@ async function removeEmployeeFromBatch(req, res, next) {
 }
 
 module.exports = {
+  getCorporateAnalytics,
   createBatch,
   getBatches,
+  getBatchById,
   updateBatch,
   deleteBatch,
   addEmployeeToBatch,
@@ -350,6 +401,7 @@ module.exports = {
   generateDelegationLink,
   getDelegationProfile,
   submitDelegationForm,
+  uploadDelegationDocument,
   getEmployees,
   addEmployee,
   updateEmployee,

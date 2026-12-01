@@ -12,11 +12,13 @@ interface AppointmentByStatus {
 }
 
 interface SlotCapacityChartProps {
-  dailyCapacity: DailySlotCapacityRow[];
+  dailyCapacity: Array<DailySlotCapacityRow & { groupsCount?: number }>;
   byStatus: AppointmentByStatus;
   totalBookedNext14d: number;
   totalCapacityNext14d: number;
   occupancyPct: number;
+  variant?: 'capacity' | 'agency_schedule';
+  upcomingConfirmedCount?: number;
 }
 
 export default function SlotCapacityChart({
@@ -25,7 +27,10 @@ export default function SlotCapacityChart({
   totalBookedNext14d,
   totalCapacityNext14d,
   occupancyPct,
+  variant = 'capacity',
+  upcomingConfirmedCount = 0,
 }: SlotCapacityChartProps) {
+  const isAgencySchedule = variant === 'agency_schedule';
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const width = 420;
@@ -47,25 +52,35 @@ export default function SlotCapacityChart({
 
   return (
     <div className="slot-chart-container">
-      {/* Occupancy Summary Bar */}
+      {/* Occupancy / Schedule Summary Bar */}
       <div className="slot-kpi-strip">
         <div className="slot-kpi-metric">
-          <span className="slot-kpi-label">14-Day Occupancy</span>
-          <strong className="slot-kpi-val">{occupancyPct.toFixed(1)}%</strong>
+          <span className="slot-kpi-label">
+            {isAgencySchedule ? 'Next 14 Days Travelers' : '14-Day Occupancy'}
+          </span>
+          <strong className="slot-kpi-val">
+            {isAgencySchedule ? `${totalBookedNext14d} pax` : `${occupancyPct.toFixed(1)}%`}
+          </strong>
         </div>
         <div className="slot-kpi-metric right">
-          <span className="slot-kpi-label">Booked / Published</span>
+          <span className="slot-kpi-label">
+            {isAgencySchedule ? 'Upcoming Bookings' : 'Booked / Published'}
+          </span>
           <strong className="slot-kpi-val-sub">
-            {totalBookedNext14d} / {totalCapacityNext14d} seats
+            {isAgencySchedule
+              ? `${upcomingConfirmedCount} active group slot${upcomingConfirmedCount === 1 ? '' : 's'}`
+              : `${totalBookedNext14d} / ${totalCapacityNext14d} seats`}
           </strong>
         </div>
       </div>
 
-      {/* 14-Day SVG Capacity Bar Chart */}
+      {/* 14-Day SVG Capacity / Agency Schedule Bar Chart */}
       <div className="slot-svg-wrapper">
-        {totalCapacityNext14d <= 0 ? (
+        {(isAgencySchedule ? totalBookedNext14d <= 0 : totalCapacityNext14d <= 0) ? (
           <div className="chart-empty-box compact">
-            No active biometric slots published for the next 14 days.
+            {isAgencySchedule
+              ? 'No agency biometric appointments scheduled in the next 14 days.'
+              : 'No active biometric slots published for the next 14 days.'}
           </div>
         ) : (
           <>
@@ -109,8 +124,13 @@ export default function SlotCapacityChart({
                 const capY = padTop + plotH - capH;
                 const bookedY = padTop + plotH - bookedH;
                 const isHovered = hoveredIdx === idx;
-                const bookedColor =
-                  row.occupancyPct >= 90 ? '#DC2626' : row.occupancyPct >= 65 ? '#D97706' : '#2563EB';
+                const bookedColor = isAgencySchedule
+                  ? '#2563EB'
+                  : row.occupancyPct >= 90
+                    ? '#DC2626'
+                    : row.occupancyPct >= 65
+                      ? '#D97706'
+                      : '#2563EB';
 
                 return (
                   <g
@@ -182,10 +202,16 @@ export default function SlotCapacityChart({
             {activeRow && (
               <div className="slot-hover-readout">
                 <strong>{activeRow.label}</strong>
-                <span>
-                  Booked: <b>{activeRow.booked}</b> / {activeRow.capacity} ({activeRow.occupancyPct.toFixed(0)}%) &bull; Free:{' '}
-                  <b>{activeRow.available}</b>
-                </span>
+                {isAgencySchedule ? (
+                  <span>
+                    Scheduled: <b>{activeRow.booked}</b> pax ({activeRow.groupsCount || 0} group booking{(activeRow.groupsCount || 0) === 1 ? '' : 's'})
+                  </span>
+                ) : (
+                  <span>
+                    Booked: <b>{activeRow.booked}</b> / {activeRow.capacity} ({activeRow.occupancyPct.toFixed(0)}%) &bull; Free:{' '}
+                    <b>{activeRow.available}</b>
+                  </span>
+                )}
               </div>
             )}
           </>

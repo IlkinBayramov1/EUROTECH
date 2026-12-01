@@ -6,11 +6,22 @@ import type {
   AdminDossierListResponse,
   AdminDossier,
   AdminDossierFilter,
+  AdminGlobalSearchResponse,
   DocumentReviewPayload,
   ConsularDecisionPayload,
 } from '@/shared/types/admin.types';
 
 export const adminService = {
+  // 0. Unified Global Search across all permitted Admin modules
+  globalSearch: (q: string, limit = 6) => {
+    const query = new URLSearchParams();
+    query.set('q', q.trim());
+    query.set('limit', String(limit));
+    return apiClient.get<{ success: boolean; data: AdminGlobalSearchResponse }>(
+      `/admin/search?${query.toString()}`
+    );
+  },
+
   // 1. Dashboard Metrics (Legacy Summary) & Executive Analytics
   getMetrics: () => 
     apiClient.get<{ success: boolean; data: { metrics: AdminMetrics } }>('/admin/metrics'),
@@ -129,4 +140,40 @@ export const adminService = {
     userId: string,
     payload: { amount: number; type: 'CREDIT' | 'DEBIT'; reason: string }
   ) => apiClient.post(`/admin/wallets/${userId}/adjust`, payload),
+
+  // 21. Additional (Exceptional / Ad-Hoc) Document Requests
+  listAdditionalDocumentRequests: (dossierId: string) =>
+    apiClient.get(`/documents/dossier/${dossierId}/additional-requests`),
+
+  createAdditionalDocumentRequests: (
+    dossierId: string,
+    payload: {
+      applicantId?: string;
+      applicantIds?: string[];
+      title: string;
+      description: string;
+      isMandatory?: boolean;
+      dueDate?: string | null;
+      sendNotification?: boolean;
+      markDossierNeedsCorrection?: boolean;
+    }
+  ) => apiClient.post(`/documents/dossier/${dossierId}/additional-requests`, payload),
+
+  updateAdditionalDocumentRequest: (
+    requestId: string,
+    payload: {
+      title?: string;
+      description?: string;
+      isMandatory?: boolean;
+      dueDate?: string | null;
+      adminNotes?: string | null;
+      status?: 'REQUESTED' | 'CANCELLED' | 'NEEDS_CORRECTION';
+    }
+  ) => apiClient.patch(`/documents/additional-requests/${requestId}`, payload),
+
+  resendAdditionalDocumentNotification: (requestId: string) =>
+    apiClient.post(`/documents/additional-requests/${requestId}/resend`, {}),
+
+  deleteAdditionalDocumentRequest: (requestId: string) =>
+    apiClient.delete(`/documents/additional-requests/${requestId}`),
 };

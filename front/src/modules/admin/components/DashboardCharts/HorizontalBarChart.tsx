@@ -7,10 +7,16 @@ export type DestinationMetricMode = 'dossiers' | 'revenue' | 'approvalRate';
 interface HorizontalBarChartProps {
   rows: DestinationStatRow[];
   metric: DestinationMetricMode;
+  countUnitLabel?: string;
   onRowClick?: (row: DestinationStatRow) => void;
 }
 
-export default function HorizontalBarChart({ rows, metric, onRowClick }: HorizontalBarChartProps) {
+export default function HorizontalBarChart({
+  rows,
+  metric,
+  countUnitLabel = 'dossiers',
+  onRowClick,
+}: HorizontalBarChartProps) {
   if (!rows || rows.length === 0) {
     return <div className="chart-empty-box">No destination country records found in this timeframe.</div>;
   }
@@ -45,7 +51,7 @@ export default function HorizontalBarChart({ rows, metric, onRowClick }: Horizon
             ? `€${row.revenueEur.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
             : metric === 'approvalRate'
               ? `${row.approvalRatePct.toFixed(1)}%`
-              : `${row.dossiers} dossiers`;
+              : `${row.dossiers} ${countUnitLabel}`;
 
         const fillColor =
           metric === 'revenue' ? '#0F1E36' : metric === 'approvalRate' ? '#059669' : '#2563EB';

@@ -1,4 +1,49 @@
 import { apiClient } from '../client';
+import { storage } from '../../utils/storage';
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || '/api/v1';
+
+export type PromoExportReportType = 'REDEMPTIONS' | 'CODES_SUMMARY';
+export type PromoExportFormat = 'CSV' | 'PDF' | 'JSON';
+
+export interface PromoExportOptions {
+  reportType: PromoExportReportType;
+  format: PromoExportFormat;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  dateField?: 'reservedAt' | 'confirmedAt';
+  promoCodeIds?: string[];
+  portals?: PromoPortalType[];
+  statuses?: string[];
+  paymentMethods?: string[];
+  columns: string[];
+  includeSummaryRow?: boolean;
+}
+
+export interface PromoExportPreviewResponse {
+  reportType: PromoExportReportType;
+  totalRows: number;
+  summary: {
+    totalRows: number;
+    confirmedCount: number;
+    reservedCount: number;
+    releasedCount: number;
+    refundedCount: number;
+    uniqueUsersCount: number;
+    uniqueCodesCount: number;
+    grossVolumeEur: number;
+    eligibleVolumeEur: number;
+    totalDiscountEur: number;
+    netCollectedEur: number;
+  };
+  columns: Array<{
+    key: string;
+    label: string;
+    group: string;
+    align: 'left' | 'right';
+  }>;
+  previewRows: Array<Record<string, string>>;
+}
 
 export type PromoDiscountType = 'PERCENTAGE' | 'FIXED_EUR';
 export type PromoApplyTarget = 'TOTAL_AMOUNT' | 'SERVICE_AND_EXTRAS_ONLY';
@@ -137,6 +182,7 @@ export const promoService = {
     scope?: PromoScope | string;
     purpose?: string;
     cartItems?: Array<{ serviceType: string; applicantId?: string }>;
+    upgradePackageId?: string | null;
   }): Promise<PromoValidationResult> => {
     const res = await apiClient.post<any>('/promocodes/validate', payload);
     return res?.data?.data || res?.data || res;
@@ -186,5 +232,61 @@ export const promoService = {
   remove: async (id: string): Promise<{ action: 'DELETED' | 'ARCHIVED' }> => {
     const res = await apiClient.delete<any>(`/admin/promocodes/${id}`);
     return res?.data || res;
+  },
+
+  previewExport: async (payload: PromoExportOptions): Promise<PromoExportPreviewResponse> => {
+    const res = await apiClient.post<any>('/admin/promocodes/export/preview', payload);
+    return res?.data || res;
+  },
+
+  downloadExport: async (payload: PromoExportOptions): Promise<{ fileName: string; rowCount: number }> => {
+    const token = storage.getToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    const response = await fetch(`${API_BASE_URL}/admin/promocodes/export`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      let errMsg = `Export failed (${response.status})`;
+      try {
+        const text = await response.text();
+        const parsed = JSON.parse(text);
+        if (parsed?.message) errMsg = parsed.message;
+      } catch {
+        // ignore parse fallback
+      }
+      throw new Error(errMsg);
+    }
+
+    const ext = payload.format === 'PDF' ? 'pdf' : payload.format === 'JSON' ? 'json' : 'csv';
+    let fileName = `EuroTech_Promo_Report_${new Date().toISOString().slice(0, 10)}.${ext}`;
+    const disposition = response.headers.get('content-disposition');
+    if (disposition && disposition.includes('filename=')) {
+      const match = disposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+      if (match && match[1]) {
+        fileName = match[1].replace(/['"]/g, '').trim();
+      }
+    }
+
+    const rowCount = Number(response.headers.get('x-export-row-count') || 0);
+    const blob = await response.blob();
+    const blobUrl = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => window.URL.revokeObjectURL(blobUrl), 2500);
+
+    return { fileName, rowCount };
   },
 };

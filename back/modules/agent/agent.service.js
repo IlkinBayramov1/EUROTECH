@@ -12,10 +12,12 @@ const agentGroupService = require('./services/agentGroup.service');
 const agentTravelerService = require('./services/agentTraveler.service');
 const agentFinanceService = require('./services/agentFinance.service');
 const agentAppointmentService = require('./services/agentAppointment.service');
+const agentAnalyticsService = require('./services/agentAnalytics.service');
 
 module.exports = {
   ...agentGroupService,
   ...agentTravelerService,
   ...agentFinanceService,
   ...agentAppointmentService,
+  ...agentAnalyticsService,
 };

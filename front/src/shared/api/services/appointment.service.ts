@@ -14,6 +14,7 @@ export interface BookAppointmentPayload {
   dossierId?: string;
   groupBatchId?: string;
   timeSlotId: string;
+  groupSize?: number;
   notes?: string;
 }
 

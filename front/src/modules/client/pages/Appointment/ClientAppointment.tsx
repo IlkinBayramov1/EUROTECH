@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useToast } from '@/shared/context/ToastContext';
 import { dossierService, appointmentService, TimeSlot } from '@/shared/api/services';
 import { vcmsApi } from '@/modules/admin/api/vcmsApi';
+import { storage } from '@/shared/utils/storage';
 import { createGoogleCalendarUrl, downloadIcsFile } from '@/shared/utils/calendar.util';
 import { getFileUrl } from '@/shared/utils/file.util';
 import './ClientAppointment.css';
@@ -11,6 +12,8 @@ export default function ClientAppointment() {
     const navigate = useNavigate();
     const { showSuccess, showError } = useToast();
     const [status, setStatus] = useState<'loading' | 'not_scheduled' | 'confirmed' | 'rescheduled' | 'cancelled'>('loading');
+    const [dossiers, setDossiers] = useState<any[]>([]);
+    const [selectedDossierId, setSelectedDossierId] = useState<string>(() => storage.getActiveDossierId() || '');
     const [appointment, setAppointment] = useState<any>(null);
     const [dossier, setDossier] = useState<any>(null);
     const [applicantNames, setApplicantNames] = useState<string>('Primary Applicant');
@@ -24,7 +27,7 @@ export default function ClientAppointment() {
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [isDownloading, setIsDownloading] = useState(false);
     const [apptNotifications, setApptNotifications] = useState<any[]>([]);
-    const [countryProviders, setCountryProviders] = useState<any[]>([]);
+    const [designatedProvider, setDesignatedProvider] = useState<any | null>(null);
 
     useEffect(() => {
         vcmsApi
@@ -34,25 +37,33 @@ export default function ClientAppointment() {
     }, []);
 
     // Load active dossier and appointments from database
-    const loadAppointmentData = useCallback(async () => {
+    const loadAppointmentData = useCallback(async (overrideDossierId?: string) => {
         try {
             const res = await dossierService.getMyDossiers();
-            const dossiers = res.data?.dossiers || [];
-            if (dossiers.length > 0) {
-                const active = dossiers[0];
+            const list = res.data?.dossiers || [];
+            setDossiers(list);
+            if (list.length > 0) {
+                const targetId = overrideDossierId || selectedDossierId || storage.getActiveDossierId() || '';
+                const active = list.find((d: any) => d.id === targetId) || list[0];
                 setDossier(active);
+                setSelectedDossierId(active.id);
+                storage.setActiveDossierId(active.id);
 
                 vcmsApi
                     .getCustomerPublishedSlots({
+                        dossierId: active.id,
                         countryId: active.countryId || active.country?.id || undefined,
                         visaTypeId: active.visaTypeId || undefined,
                         visaPurposeId: active.visaPurposeId || undefined,
                         groupSize: Math.max(1, active.applicants?.length || 1),
                     })
                     .then((pRes) => {
-                        if (pRes.data?.providers) setCountryProviders(pRes.data.providers);
+                        const resolved = pRes.data?.designatedProvider || pRes.data?.providers?.[0] || null;
+                        setDesignatedProvider(resolved);
                     })
-                    .catch(() => {});
+                    .catch(() => {
+                        setDesignatedProvider(null);
+                    });
 
                 // Extract all applicants for display
                 if (active.applicants && active.applicants.length > 0) {
@@ -95,78 +106,59 @@ export default function ClientAppointment() {
             } else {
                 setDossier(null);
                 setAppointment(null);
+                setDesignatedProvider(null);
                 setStatus('not_scheduled');
             }
         } catch (err) {
             console.error('Failed to load appointments:', err);
             setStatus('not_scheduled');
         }
-    }, []);
+    }, [selectedDossierId]);
 
     useEffect(() => {
         loadAppointmentData();
     }, [loadAppointmentData]);
 
-    // Fetch slots for booking/rescheduling (VCMS published slots first, fallback to general slots)
+    // Fetch strictly published open slots for the SINGLE designated consular facility (VAC or Embassy)
     const fetchAvailableSlots = async () => {
         setLoadingSlots(true);
         try {
+            if (!dossier?.id) {
+                setAvailableSlots([]);
+                setSelectedSlotId('');
+                return;
+            }
             const groupSize = Math.max(1, dossier?.applicants?.length || 1);
-            let slotsList: any[] = [];
+            const vcmsRes = await vcmsApi.getCustomerPublishedSlots({
+                dossierId: dossier.id,
+                countryId: dossier?.countryId || dossier?.country?.id || undefined,
+                visaTypeId: dossier?.visaTypeId || undefined,
+                visaPurposeId: dossier?.visaPurposeId || undefined,
+                groupSize,
+            });
 
-            try {
-                const vcmsRes = await vcmsApi.getCustomerPublishedSlots({
-                    countryId: dossier?.countryId || dossier?.country?.id || undefined,
-                    visaTypeId: dossier?.visaTypeId || undefined,
-                    visaPurposeId: dossier?.visaPurposeId || undefined,
-                    groupSize,
-                });
-                if (vcmsRes.data?.providers) {
-                    setCountryProviders(vcmsRes.data.providers);
-                }
-                if (Array.isArray(vcmsRes.data?.slots) && vcmsRes.data.slots.length > 0) {
-                    slotsList = vcmsRes.data.slots;
-                }
-            } catch {
-                // fallback to appointmentService.getSlots below
-            }
+            const resolved = vcmsRes.data?.designatedProvider || vcmsRes.data?.providers?.[0] || null;
+            setDesignatedProvider(resolved);
 
-            if (slotsList.length === 0) {
-                const res = await appointmentService.getSlots(undefined, undefined, {
-                    countryId: dossier?.countryId || dossier?.country?.id,
-                    visaTypeId: dossier?.visaTypeId,
-                    groupSize,
-                } as any);
-                slotsList = res.data?.slots || [];
-            }
-
-            const now = new Date();
-            const validSlots = slotsList.filter((s: any) => {
-                if (s.isActive === false || ['DRAFT', 'BLOCKED', 'CLOSED'].includes(s.slotStatus)) return false;
-                if ((s.capacity - (s.bookedCount || 0)) < groupSize) return false;
-                const d = new Date(s.date);
-                const match = (s.startTime || '').match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
-                if (match) {
-                    let h = parseInt(match[1], 10);
-                    const m = parseInt(match[2], 10);
-                    const ampm = (match[3] || '').toUpperCase();
-                    if (ampm === 'PM' && h < 12) h += 12;
-                    if (ampm === 'AM' && h === 12) h = 0;
-                    d.setHours(h, m, 0, 0);
-                }
-                return d > now;
+            const rawSlots: any[] = Array.isArray(vcmsRes.data?.slots) ? vcmsRes.data.slots : [];
+            const validSlots = rawSlots.filter((s: any) => {
+                if (resolved && s.providerId && s.providerId !== resolved.id) return false;
+                if (s.isActive === false || ['DRAFT', 'BLOCKED', 'CLOSED', 'FULL'].includes(s.slotStatus)) return false;
+                const rem = Number(s.availableCapacity ?? (s.capacity - (s.bookedCount || 0)));
+                return rem >= groupSize;
             });
 
             setAvailableSlots(validSlots);
-            const firstAvailable = validSlots.find((s: any) => (s.capacity - s.bookedCount) >= groupSize);
-            if (firstAvailable) {
-                setSelectedSlotId(firstAvailable.id);
-            } else if (validSlots.length > 0) {
+            if (validSlots.length > 0) {
                 setSelectedSlotId(validSlots[0].id);
+            } else {
+                setSelectedSlotId('');
             }
         } catch (err) {
             console.error('Slot loading error:', err);
-            showError('Could not load appointment slots.');
+            setAvailableSlots([]);
+            setSelectedSlotId('');
+            showError('Could not load designated consular appointment slots.');
         } finally {
             setLoadingSlots(false);
         }
@@ -334,33 +326,30 @@ export default function ClientAppointment() {
         showSuccess('iCalendar (.ics) pass downloaded!');
     };
 
-    // Group available slots by date for modal display
+    // Group backend-validated open slots by date for modal display
     const groupedSlots = useMemo(() => {
         const groups: Record<string, TimeSlot[]> = {};
-        const now = new Date();
-
-        availableSlots.forEach(slot => {
-            if (!slot.isActive) return;
-            const slotDate = new Date(slot.date);
-            const match = (slot.startTime || '').match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
-            if (match) {
-                let h = parseInt(match[1], 10);
-                const m = parseInt(match[2], 10);
-                const ampm = (match[3] || '').toUpperCase();
-                if (ampm === 'PM' && h < 12) h += 12;
-                if (ampm === 'AM' && h === 12) h = 0;
-                slotDate.setHours(h, m, 0, 0);
-            }
-            if (slotDate <= now) return;
-
-            const d = new Date(slot.date).toLocaleDateString('en-US', {
-                weekday: 'short',
-                month: 'short',
-                day: 'numeric',
-                year: 'numeric'
-            });
-            if (!groups[d]) groups[d] = [];
-            groups[d].push(slot);
+        availableSlots.forEach((slot: any) => {
+            if (slot.isActive === false) return;
+            const rawDateStr = slot.slotDate || String(slot.date).slice(0, 10);
+            const [y, m, d] = rawDateStr.split('-').map(Number);
+            const displayDate =
+                y && m && d
+                    ? new Date(Date.UTC(y, m - 1, d, 12, 0, 0)).toLocaleDateString('en-US', {
+                          weekday: 'short',
+                          month: 'short',
+                          day: 'numeric',
+                          year: 'numeric',
+                          timeZone: 'UTC',
+                      })
+                    : new Date(slot.date).toLocaleDateString('en-US', {
+                          weekday: 'short',
+                          month: 'short',
+                          day: 'numeric',
+                          year: 'numeric',
+                      });
+            if (!groups[displayDate]) groups[displayDate] = [];
+            groups[displayDate].push(slot);
         });
         return groups;
     }, [availableSlots]);
@@ -375,7 +364,12 @@ export default function ClientAppointment() {
         ? `${appointment.appointmentTime} (Local Time)`
         : '10:30 AM (Local Time)';
 
-    const venueLocation = appointment?.timeSlot?.location || appointment?.location || dossier?.appointmentLocation || 'EuroTech Visa Application Center';
+    const venueLocation =
+        appointment?.timeSlot?.location ||
+        appointment?.location ||
+        dossier?.appointmentLocation ||
+        designatedProvider?.displayName ||
+        'Designated Consular Facility';
 
     if (status !== 'loading' && !dossier) {
         return (
@@ -436,6 +430,36 @@ export default function ClientAppointment() {
                         )}
                     </h1>
                     <p className="docs-subtitle">View your scheduled biometric data submission and document handover details.</p>
+                    {dossiers.length > 1 && (
+                        <div style={{ marginTop: 10 }}>
+                            <select
+                                aria-label="Select Active Dossier"
+                                value={dossier?.id || ''}
+                                onChange={(e) => {
+                                    const nextId = e.target.value;
+                                    setSelectedDossierId(nextId);
+                                    storage.setActiveDossierId(nextId);
+                                    loadAppointmentData(nextId);
+                                }}
+                                style={{
+                                    padding: '8px 12px',
+                                    borderRadius: 8,
+                                    border: '1px solid #cbd5e1',
+                                    background: '#ffffff',
+                                    color: '#0f172a',
+                                    fontSize: '0.84rem',
+                                    fontWeight: 600,
+                                }}
+                            >
+                                {dossiers.map((d) => (
+                                    <option key={d.id} value={d.id}>
+                                        {d.dossierNumber || d.id.slice(0, 8)} — {d.country?.nameEn || 'Destination'}
+                                        {d.visaPurpose?.nameEn ? ` (${d.visaPurpose.nameEn})` : ''}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                    )}
                 </div>
                 {(status === 'confirmed' || status === 'rescheduled') && (
                     <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
@@ -662,53 +686,72 @@ export default function ClientAppointment() {
                     </div>
 
                     <div className="appt-card location-card">
-                        <h3>Location &amp; Official Consular Offices</h3>
+                        <h3>
+                            {designatedProvider?.providerType === 'EMBASSY'
+                                ? 'Designated Embassy'
+                                : 'Designated Visa Application Centre'}
+                        </h3>
                         <div className="location-box">
                             <div className="location-icon">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
                             </div>
                             <div className="location-info">
-                                <h4>{venueLocation}</h4>
+                                <h4>{designatedProvider?.displayName || venueLocation}</h4>
                                 <p>
-                                    {countryProviders[0]?.visaApplicationCentre?.address ||
-                                        countryProviders[0]?.embassy?.address ||
-                                        (venueLocation.includes('Premium')
-                                            ? 'Port Baku Towers, 7th Floor, Neftchilar Ave 153'
-                                            : '15 Nobel Avenue, Azure Business Center, 4th Floor')}
+                                    {designatedProvider?.visaApplicationCentre?.address ||
+                                        designatedProvider?.embassy?.address ||
+                                        'Address provided upon booking confirmation'}
                                 </p>
-                                <p>Baku, Azerbaijan</p>
+                                <p>
+                                    Timezone: {designatedProvider?.timezone || 'Asia/Baku'}
+                                    {(designatedProvider?.visaApplicationCentre?.telephone || designatedProvider?.embassy?.telephone)
+                                        ? ` · Tel: ${designatedProvider?.visaApplicationCentre?.telephone || designatedProvider?.embassy?.telephone}`
+                                        : ''}
+                                </p>
                             </div>
                         </div>
-                        {countryProviders.length > 0 && (
-                            <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8, fontSize: '0.8rem', color: '#475569' }}>
-                                {countryProviders.map((prov) => {
-                                    const office = prov.visaApplicationCentre || prov.embassy;
-                                    return (
-                                        <div
-                                            key={prov.id}
-                                            style={{
-                                                padding: '8px 10px',
-                                                borderRadius: 8,
-                                                background: '#f8fafc',
-                                                border: '1px solid #e2e8f0',
-                                            }}
-                                        >
-                                            <strong style={{ color: '#0f172a', display: 'block' }}>
-                                                {prov.displayName} ({prov.timezone || 'Asia/Baku'})
-                                            </strong>
-                                            {office?.address && <div>Address: {office.address}</div>}
-                                            {(office?.telephone || office?.email) && (
-                                                <div>
-                                                    {office?.telephone ? `Tel: ${office.telephone}` : ''}{' '}
-                                                    {office?.email ? `· Email: ${office.email}` : ''}
-                                                </div>
-                                            )}
-                                        </div>
-                                    );
-                                })}
+                        {designatedProvider && (
+                            <div
+                                style={{
+                                    marginTop: 12,
+                                    padding: '10px 12px',
+                                    borderRadius: 8,
+                                    background: '#f8fafc',
+                                    border: '1px solid #e2e8f0',
+                                    fontSize: '0.8rem',
+                                    color: '#475569',
+                                }}
+                            >
+                                <span
+                                    style={{
+                                        display: 'inline-block',
+                                        padding: '2px 8px',
+                                        borderRadius: 999,
+                                        fontSize: '0.7rem',
+                                        fontWeight: 800,
+                                        textTransform: 'uppercase',
+                                        background: designatedProvider.providerType === 'EMBASSY' ? '#ede9fe' : '#dbeafe',
+                                        color: designatedProvider.providerType === 'EMBASSY' ? '#5b21b6' : '#1e40af',
+                                        marginBottom: 6,
+                                    }}
+                                >
+                                    {designatedProvider.providerType === 'EMBASSY'
+                                        ? 'Embassy Submission Channel'
+                                        : 'Visa Application Centre Channel'}
+                                </span>
+                                {(designatedProvider.visaApplicationCentre?.workingHours || designatedProvider.embassy?.consularHours) && (
+                                    <div>
+                                        Hours: {designatedProvider.visaApplicationCentre?.workingHours || designatedProvider.embassy?.consularHours}
+                                    </div>
+                                )}
+                                {(designatedProvider.visaApplicationCentre?.email || designatedProvider.embassy?.email) && (
+                                    <div>
+                                        Email: {designatedProvider.visaApplicationCentre?.email || designatedProvider.embassy?.email}
+                                    </div>
+                                )}
                             </div>
                         )}
-                        <a href="https://maps.google.com/?q=EuroTech+Visa+Application+Center+Baku" target="_blank" rel="noreferrer" className="map-link">
+                        <a href={`https://maps.google.com/?q=${encodeURIComponent(designatedProvider?.visaApplicationCentre?.address || designatedProvider?.embassy?.address || designatedProvider?.displayName || venueLocation)}`} target="_blank" rel="noreferrer" className="map-link">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
                             View on Google Maps
                         </a>
@@ -728,9 +771,17 @@ export default function ClientAppointment() {
                         padding: '28px', maxWidth: '520px', width: '92%', color: '#fff', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)'
                     }}>
                         <h3 style={{ fontSize: '18px', fontWeight: 700, marginBottom: '6px' }}>Schedule Biometric Appointment</h3>
-                        <p style={{ fontSize: '13px', color: '#94A3B8', marginBottom: '18px' }}>
-                            Select your preferred date and time slot for consular biometrics and passport validation.
+                        <p style={{ fontSize: '13px', color: '#94A3B8', marginBottom: '12px' }}>
+                            Select your preferred date and time slot at your designated consular facility.
                         </p>
+                        {designatedProvider && (
+                            <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(37, 99, 235, 0.14)', border: '1px solid rgba(96, 165, 250, 0.35)', marginBottom: 16, fontSize: '0.82rem' }}>
+                                <span style={{ display: 'inline-block', fontSize: '0.68rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#93c5fd', marginBottom: 2 }}>
+                                    {designatedProvider.providerType === 'EMBASSY' ? 'Designated Embassy' : 'Designated Visa Application Centre'}
+                                </span>
+                                <div style={{ fontWeight: 700, color: '#f8fafc' }}>{designatedProvider.displayName}</div>
+                            </div>
+                        )}
 
                         {loadingSlots ? (
                             <div style={{ textAlign: 'center', padding: '30px', color: '#94A3B8' }}>Loading available slots...</div>
@@ -791,9 +842,17 @@ export default function ClientAppointment() {
                         padding: '28px', maxWidth: '520px', width: '92%', color: '#fff', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)'
                     }}>
                         <h3 style={{ fontSize: '18px', fontWeight: 700, marginBottom: '6px' }}>Reschedule Biometric Appointment</h3>
-                        <p style={{ fontSize: '13px', color: '#94A3B8', marginBottom: '18px' }}>
-                            Choose a newly available time slot. Your current appointment reservation will be updated automatically.
+                        <p style={{ fontSize: '13px', color: '#94A3B8', marginBottom: '12px' }}>
+                            Choose a newly available time slot at your designated consular facility.
                         </p>
+                        {designatedProvider && (
+                            <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(37, 99, 235, 0.14)', border: '1px solid rgba(96, 165, 250, 0.35)', marginBottom: 16, fontSize: '0.82rem' }}>
+                                <span style={{ display: 'inline-block', fontSize: '0.68rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#93c5fd', marginBottom: 2 }}>
+                                    {designatedProvider.providerType === 'EMBASSY' ? 'Designated Embassy' : 'Designated Visa Application Centre'}
+                                </span>
+                                <div style={{ fontWeight: 700, color: '#f8fafc' }}>{designatedProvider.displayName}</div>
+                            </div>
+                        )}
 
                         {loadingSlots ? (
                             <div style={{ textAlign: 'center', padding: '30px', color: '#94A3B8' }}>Loading available slots...</div>

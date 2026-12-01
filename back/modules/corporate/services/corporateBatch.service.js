@@ -8,6 +8,116 @@ const { calculatePortalFees } = require('../../../utils/finance.util');
 const { getPricingCatalog } = require('../../service/pricingConfig.service');
 const walletService = require('../../payment/wallet.service');
 const { nextBookingCode } = require('../../vcms/services/codeGenerator.service');
+const { assertSlotBookableInTx } = require('../../vcms/services/appointmentEngine.service');
+const vcmsService = require('../../vcms/services/vcms.service');
+const { APPLICANT_ORDER_BY } = require('../../../utils/applicantOrder.util');
+
+/**
+ * Resolves exact Country, legacy VisaCategory, active VCMS VisaType, active VCMS VisaPurpose,
+ * and latest active ConfigurationVersion for any Corporate batch dossier.
+ */
+async function resolveCorporateCountryAndVcmsInTx(
+  tx,
+  { destination, countryId, visaTypeId, visaPurposeId, duration, projectReason } = {}
+) {
+  let country = null;
+  if (countryId) {
+    country = await tx.country.findUnique({ where: { id: countryId } });
+  }
+  const destStr = String(destination || '').trim();
+  if (!country && destStr) {
+    country = await tx.country.findFirst({
+      where: {
+        OR: [
+          { code: destStr.toUpperCase() },
+          { nameEn: { equals: destStr } },
+          { nameAz: { equals: destStr } },
+          { nameEn: { contains: destStr } },
+          { nameAz: { contains: destStr } },
+        ],
+      },
+    });
+  }
+  if (!country) {
+    country = (await tx.country.findFirst({ where: { code: 'HU' } })) || (await tx.country.findFirst());
+  }
+  if (!country) {
+    country = await tx.country.create({
+      data: { code: 'HU', nameAz: 'Macaristan', nameEn: 'Hungary', nameRu: 'Vengriya' },
+    });
+  }
+
+  let resolvedVisaPurpose = null;
+  let resolvedVisaType = null;
+  if (visaPurposeId) {
+    resolvedVisaPurpose = await tx.visaPurpose.findUnique({
+      where: { id: visaPurposeId },
+      include: { visaType: true },
+    });
+    resolvedVisaType = resolvedVisaPurpose?.visaType || null;
+  }
+  if (!resolvedVisaType && visaTypeId) {
+    resolvedVisaType = await tx.visaType.findUnique({ where: { id: visaTypeId } });
+  }
+  if (!resolvedVisaType && country) {
+    const targetStay = String(duration || 'short').toLowerCase() === 'long' ? 'LONG' : 'SHORT';
+    resolvedVisaType =
+      (await tx.visaType.findFirst({
+        where: { countryId: country.id, stayCategory: targetStay, status: 'ACTIVE' },
+        orderBy: { displayOrder: 'asc' },
+      })) ||
+      (await tx.visaType.findFirst({
+        where: { countryId: country.id, status: 'ACTIVE' },
+        orderBy: { displayOrder: 'asc' },
+      }));
+  }
+  if (!resolvedVisaPurpose && resolvedVisaType) {
+    const reasonStr = String(projectReason || 'Business').trim();
+    resolvedVisaPurpose =
+      (await tx.visaPurpose.findFirst({
+        where: {
+          visaTypeId: resolvedVisaType.id,
+          status: 'ACTIVE',
+          OR: [{ nameEn: { contains: reasonStr } }, { nameAz: { contains: reasonStr } }],
+        },
+        orderBy: { displayOrder: 'asc' },
+      })) ||
+      (await tx.visaPurpose.findFirst({
+        where: { visaTypeId: resolvedVisaType.id, status: 'ACTIVE' },
+        orderBy: { displayOrder: 'asc' },
+      }));
+  }
+
+  let configurationVersionId = null;
+  if (country?.id) {
+    const latestVersion = await tx.configurationVersion.findFirst({
+      where: { countryId: country.id, status: 'ACTIVE' },
+      orderBy: { versionNumber: 'desc' },
+    });
+    if (latestVersion) configurationVersionId = latestVersion.id;
+  }
+
+  let category = await tx.visaCategory.findFirst({ where: { countryId: country.id } });
+  if (!category) {
+    category = await tx.visaCategory.create({
+      data: {
+        countryId: country.id,
+        code: 'CORPORATE_SCHENGEN',
+        nameAz: 'Korporativ Viza',
+        nameEn: 'Corporate Schengen Visa',
+        nameRu: 'Korporativnaya Viza',
+      },
+    });
+  }
+
+  return {
+    country,
+    category,
+    resolvedVisaType,
+    resolvedVisaPurpose,
+    configurationVersionId,
+  };
+}
 
 const uploadDir = path.resolve(env.UPLOAD_DIR);
 if (!fs.existsSync(uploadDir)) {
@@ -63,85 +173,20 @@ async function createBatch({
 
   return await prisma.$transaction(async (tx) => {
     // 1. Ölkə və Viza kateqoriyası / VCMS həlli
-    let country = null;
-    if (countryId) {
-      country = await tx.country.findUnique({ where: { id: countryId } });
-    }
-    if (!country && dest) {
-      country = await tx.country.findFirst({
-        where: {
-          OR: [
-            { code: dest.toUpperCase() },
-            { nameEn: { equals: dest } },
-            { nameAz: { equals: dest } },
-            { nameEn: { contains: dest } },
-            { nameAz: { contains: dest } },
-          ],
-        },
-      });
-    }
-    if (!country) {
-      country =
-        (await tx.country.findFirst({ where: { code: 'HU' } })) || (await tx.country.findFirst());
-      if (!country) {
-        country = await tx.country.create({
-          data: { code: 'HU', nameAz: 'Macaristan', nameEn: 'Hungary', nameRu: 'Vengriya' },
-        });
-      }
-    }
-
-    let resolvedVisaPurpose = null;
-    let resolvedVisaType = null;
-    if (visaPurposeId) {
-      resolvedVisaPurpose = await tx.visaPurpose.findUnique({
-        where: { id: visaPurposeId },
-        include: { visaType: true },
-      });
-      resolvedVisaType = resolvedVisaPurpose?.visaType || null;
-    }
-    if (!resolvedVisaType && visaTypeId) {
-      resolvedVisaType = await tx.visaType.findUnique({ where: { id: visaTypeId } });
-    }
-    if (!resolvedVisaType && country) {
-      const targetStay = String(duration || 'short').toLowerCase() === 'long' ? 'LONG' : 'SHORT';
-      resolvedVisaType =
-        (await tx.visaType.findFirst({
-          where: { countryId: country.id, stayCategory: targetStay, status: 'ACTIVE' },
-          orderBy: { displayOrder: 'asc' },
-        })) ||
-        (await tx.visaType.findFirst({
-          where: { countryId: country.id, status: 'ACTIVE' },
-          orderBy: { displayOrder: 'asc' },
-        }));
-    }
-    if (!resolvedVisaPurpose && resolvedVisaType) {
-      const reasonStr = String(projectReason || 'Business').trim();
-      resolvedVisaPurpose =
-        (await tx.visaPurpose.findFirst({
-          where: {
-            visaTypeId: resolvedVisaType.id,
-            status: 'ACTIVE',
-            OR: [
-              { nameEn: { contains: reasonStr } },
-              { nameAz: { contains: reasonStr } },
-            ],
-          },
-          orderBy: { displayOrder: 'asc' },
-        })) ||
-        (await tx.visaPurpose.findFirst({
-          where: { visaTypeId: resolvedVisaType.id, status: 'ACTIVE' },
-          orderBy: { displayOrder: 'asc' },
-        }));
-    }
-
-    let configurationVersionId = null;
-    if (country?.id) {
-      const latestVersion = await tx.configurationVersion.findFirst({
-        where: { countryId: country.id, status: 'ACTIVE' },
-        orderBy: { versionNumber: 'desc' },
-      });
-      if (latestVersion) configurationVersionId = latestVersion.id;
-    }
+    const {
+      country,
+      category,
+      resolvedVisaType,
+      resolvedVisaPurpose,
+      configurationVersionId,
+    } = await resolveCorporateCountryAndVcmsInTx(tx, {
+      destination: dest,
+      countryId,
+      visaTypeId,
+      visaPurposeId,
+      duration,
+      projectReason,
+    });
 
     const baseConsularFee =
       resolvedVisaPurpose?.consularFeeOverride ?? resolvedVisaType?.defaultFeeEur;
@@ -174,13 +219,6 @@ async function createBatch({
       },
     });
 
-    let category = await tx.visaCategory.findFirst({ where: { countryId: country.id } });
-    if (!category) {
-      category = await tx.visaCategory.create({
-        data: { countryId: country.id, code: 'CORPORATE_SCHENGEN', nameAz: 'Korporativ Viza', nameEn: 'Corporate Schengen Visa', nameRu: 'Korporativnaya Viza' },
-      });
-    }
-
     // 3. Korporativ Partiyaya bağlı Dossier yaradılması
     const dossier = await tx.dossier.create({
       data: {
@@ -205,7 +243,8 @@ async function createBatch({
     const createdApplicants = [];
     const createdEmployees = [];
 
-    for (const emp of empList) {
+    for (let empIdx = 0; empIdx < empList.length; empIdx += 1) {
+      const emp = empList[empIdx];
       // Applicant qeydi (Dosye altında)
       const applicant = await tx.applicant.create({
         data: {
@@ -215,6 +254,8 @@ async function createBatch({
           passportNumber: emp.passportNumber || `P${Math.floor(1000000 + Math.random() * 9000000)}`,
           birthDate: emp.dob ? new Date(emp.dob) : null,
           nationality: emp.nationality || 'AZ',
+          familyRole: empIdx === 0 ? 'PRIMARY' : 'OTHER',
+          displayOrder: empIdx,
           formDataJson: {
             department: emp.department || 'General',
             jobTitle: emp.role || emp.jobTitle || 'Specialist',
@@ -289,73 +330,65 @@ async function createBatch({
       }
     }
 
-    // 5. Randevu təyini (Step 4)
+    // 5. Randevu təyini (Step 4 — Strictly Published Open Slots Only)
     let appointment = null;
     if (appointmentDate || timeSlotId) {
-      const apptDateObj = appointmentDate ? new Date(appointmentDate) : new Date();
-      const startOfDay = new Date(new Date(apptDateObj).setHours(0, 0, 0, 0));
-      const endOfDay = new Date(new Date(apptDateObj).setHours(23, 59, 59, 999));
+      const apptDateObj = appointmentDate ? new Date(appointmentDate) : null;
+      const apptDayStr = appointmentDate ? String(appointmentDate).slice(0, 10) : null;
+      const startOfDay = apptDateObj ? new Date(new Date(apptDateObj).setUTCHours(0, 0, 0, 0)) : null;
+      const endOfDay = apptDateObj ? new Date(new Date(apptDateObj).setUTCHours(23, 59, 59, 999)) : null;
       const timeStr = appointmentTime || '10:30 AM';
 
       let slot = null;
       if (timeSlotId) {
-        slot = await tx.timeSlot.findUnique({ where: { id: timeSlotId } });
+        slot = await tx.timeSlot.findUnique({
+          where: { id: timeSlotId },
+          include: { schedule: true, provider: true },
+        });
       }
       // If appointmentTime is a UUID or slot ID
       if (!slot && appointmentTime && (appointmentTime.length === 36 || (appointmentTime.includes('-') && appointmentTime.length > 20))) {
-        slot = await tx.timeSlot.findUnique({ where: { id: appointmentTime } });
+        slot = await tx.timeSlot.findUnique({
+          where: { id: appointmentTime },
+          include: { schedule: true, provider: true },
+        });
       }
 
-      if (!slot && appointmentDate) {
+      if (!slot && appointmentDate && startOfDay && endOfDay) {
         slot = await tx.timeSlot.findFirst({
           where: {
-            date: { gte: startOfDay, lte: endOfDay },
+            isActive: true,
+            slotStatus: 'AVAILABLE',
             startTime: timeStr,
-            isActive: true,
-            slotStatus: 'AVAILABLE',
-            ...(country?.id ? { OR: [{ countryId: country.id }, { countryId: null }] } : {}),
+            AND: [
+              { OR: [{ slotDate: apptDayStr }, { date: { gte: startOfDay, lte: endOfDay } }] },
+              { OR: [{ scheduleId: null }, { schedule: { status: 'PUBLISHED' } }] },
+              ...(country?.id ? [{ OR: [{ countryId: country.id }, { countryId: null }] }] : []),
+            ],
           },
+          include: { schedule: true, provider: true },
         });
       }
 
-      const defaultCorpLoc = visaCenter || 'EuroTech Main Center';
-
-      if (slot) {
-        if (['DRAFT', 'BLOCKED', 'CLOSED'].includes(slot.slotStatus)) {
-          const err = new Error(`Selected time slot is not available for booking (Status: ${slot.slotStatus})`);
-          err.statusCode = 400;
-          throw err;
-        }
-        const remaining = slot.capacity - slot.bookedCount;
-        if (remaining < batchSize) {
-          const err = new Error(`Selected time slot has insufficient capacity (Available: ${remaining}, Batch size: ${batchSize})`);
-          err.statusCode = 400;
-          throw err;
-        }
-        const newBookedCount = slot.bookedCount + batchSize;
-        slot = await tx.timeSlot.update({
-          where: { id: slot.id },
-          data: {
-            bookedCount: newBookedCount,
-            slotStatus: newBookedCount >= slot.capacity ? 'FULL' : 'AVAILABLE',
-          },
-        });
-      } else {
-        slot = await tx.timeSlot.create({
-          data: {
-            date: startOfDay,
-            startTime: (timeStr && timeStr.length < 20) ? timeStr : '10:30 AM',
-            capacity: Math.max(15, batchSize + 5),
-            bookedCount: batchSize,
-            slotStatus: 'AVAILABLE',
-            countryId: country?.id || null,
-            visaTypeId: resolvedVisaType?.id || null,
-            visaPurposeId: resolvedVisaPurpose?.id || null,
-            location: defaultCorpLoc,
-            isActive: true,
-          },
-        });
+      if (!slot) {
+        const err = new Error(
+          'Selected appointment slot is not available or has not been opened. Please select an open date and time from the calendar.'
+        );
+        err.statusCode = 400;
+        throw err;
       }
+
+      await assertSlotBookableInTx(tx, slot, batchSize);
+
+      const defaultCorpLoc = visaCenter || slot.location || 'EuroTech Main Center';
+      const newBookedCount = slot.bookedCount + batchSize;
+      slot = await tx.timeSlot.update({
+        where: { id: slot.id },
+        data: {
+          bookedCount: newBookedCount,
+          slotStatus: newBookedCount >= slot.capacity ? 'FULL' : 'AVAILABLE',
+        },
+      });
 
       const bookingCode = await nextBookingCode(tx);
       const resolvedLoc = slot.location || defaultCorpLoc;
@@ -535,6 +568,7 @@ async function getCorporateBatches(userId) {
           visaType: true,
           visaPurpose: true,
           applicants: {
+            orderBy: APPLICANT_ORDER_BY,
             include: { documents: true },
           },
           documents: true,
@@ -566,17 +600,131 @@ async function getCorporateBatches(userId) {
     orderBy: { createdAt: 'desc' },
   });
 
+  // Resolve active VCMS purposeId per batch (handles legacy null-purpose batches too)
+  const batchPurposeIdMap = new Map();
+  const distinctPurposeIds = new Set();
+  const allApplicantIds = [];
+
+  for (const b of batches) {
+    const primaryDossier = b.dossiers?.[0] || null;
+    let resolvedPurposeId = primaryDossier?.visaPurposeId || null;
+    if (!resolvedPurposeId && primaryDossier) {
+      resolvedPurposeId = await vcmsService.resolveActivePurposeIdForDossier({
+        ...primaryDossier,
+        groupBatch: b,
+      });
+    }
+    if (resolvedPurposeId) {
+      batchPurposeIdMap.set(b.id, resolvedPurposeId);
+      distinctPurposeIds.add(resolvedPurposeId);
+    }
+    for (const d of b.dossiers || []) {
+      for (const a of d.applicants || []) {
+        allApplicantIds.push(a.id);
+      }
+    }
+  }
+
+  // Batched VCMS metadata queries (zero N+1)
+  const purposeIdArr = Array.from(distinctPurposeIds);
+  const [docConfigs, qCounts, appAnsCounts] = await Promise.all([
+    purposeIdArr.length > 0
+      ? prisma.purposeDocumentConfig.findMany({
+          where: {
+            visaPurposeId: { in: purposeIdArr },
+            isActive: true,
+            globalDocument: { status: 'ACTIVE' },
+          },
+          include: {
+            globalDocument: {
+              select: { documentCode: true, legacyDocCode: true },
+            },
+          },
+          orderBy: { displayOrder: 'asc' },
+        })
+      : Promise.resolve([]),
+    purposeIdArr.length > 0
+      ? prisma.purposeQuestionConfig.groupBy({
+          by: ['visaPurposeId'],
+          where: {
+            visaPurposeId: { in: purposeIdArr },
+            isActive: true,
+            globalQuestion: { status: 'ACTIVE' },
+          },
+          _count: { id: true },
+        })
+      : Promise.resolve([]),
+    allApplicantIds.length > 0
+      ? prisma.applicantQuestionAnswer.groupBy({
+          by: ['applicantId'],
+          where: { applicantId: { in: allApplicantIds } },
+          _count: { id: true },
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const docsByPurposeId = new Map();
+  for (const cfg of docConfigs) {
+    if (!docsByPurposeId.has(cfg.visaPurposeId)) {
+      docsByPurposeId.set(cfg.visaPurposeId, []);
+    }
+    docsByPurposeId.get(cfg.visaPurposeId).push({
+      configId: cfg.id,
+      documentCode: cfg.globalDocument?.documentCode || null,
+      legacyDocCode: cfg.globalDocument?.legacyDocCode || null,
+      isRequired: cfg.isRequired !== false,
+    });
+  }
+
+  const questionCountByPurposeId = new Map();
+  for (const row of qCounts) {
+    questionCountByPurposeId.set(row.visaPurposeId, row._count?.id || 0);
+  }
+
+  const answerCountByApplicantId = new Map();
+  for (const row of appAnsCounts) {
+    answerCountByApplicantId.set(row.applicantId, row._count?.id || 0);
+  }
+
   return batches.map((b) => {
+    const vcmsPurposeId = batchPurposeIdMap.get(b.id) || null;
+    const purposeDocs = vcmsPurposeId ? docsByPurposeId.get(vcmsPurposeId) || [] : [];
+    const vcmsRequiredDocsCount = purposeDocs.length;
+    const vcmsMandatoryDocsCount = purposeDocs.filter((d) => d.isRequired).length;
+    const vcmsTotalQuestionsCount = vcmsPurposeId ? questionCountByPurposeId.get(vcmsPurposeId) || 0 : 0;
+
     let allApplicants = [];
     b.dossiers.forEach((d) => {
       if (d.applicants) {
         d.applicants.forEach((a) => {
           const docs = a.documents || [];
-          const hasRejected = docs.some((doc) => doc.status === 'REJECTED');
+          let uploadedVcmsDocsCount = docs.length;
+          if (vcmsPurposeId) {
+            uploadedVcmsDocsCount = purposeDocs.filter((reqCfg) =>
+              docs.some(
+                (doc) =>
+                  (reqCfg.configId && doc.purposeDocumentConfigId === reqCfg.configId) ||
+                  (reqCfg.documentCode && doc.globalDocumentCode === reqCfg.documentCode) ||
+                  (reqCfg.legacyDocCode && doc.requiredDocumentType === reqCfg.legacyDocCode) ||
+                  (reqCfg.documentCode && doc.requiredDocumentType === reqCfg.documentCode)
+              )
+            ).length;
+          }
+
+          const hasRejected = docs.some((doc) => doc.status === 'REJECTED' || doc.status === 'NEEDS_CORRECTION');
           const verifiedCount = docs.filter((doc) => doc.status === 'VERIFIED').length;
-          const allVerified = docs.length >= 2 && verifiedCount === docs.length;
+          const minRequired = vcmsPurposeId ? Math.max(1, vcmsMandatoryDocsCount || vcmsRequiredDocsCount) : 1;
+          const allVerified = docs.length >= minRequired && verifiedCount === docs.length;
           const status = hasRejected ? 'action_req' : allVerified ? 'verified' : 'pending';
-          const formProgress = a.formDataJson?.formProgress || (allVerified ? 100 : docs.length > 0 ? 60 : 30);
+
+          const vcmsAnsweredCount = answerCountByApplicantId.get(a.id) || 0;
+          const storedPct = Number(a.formDataJson?.formProgress);
+          const vcmsFormProgress =
+            Number.isFinite(storedPct) && storedPct >= 0
+              ? Math.min(100, Math.round(storedPct))
+              : vcmsTotalQuestionsCount > 0
+                ? Math.min(100, Math.round((vcmsAnsweredCount / vcmsTotalQuestionsCount) * 100))
+                : 0;
 
           allApplicants.push({
             id: a.id,
@@ -590,7 +738,13 @@ async function getCorporateBatches(userId) {
             nationality: a.nationality,
             gender: a.gender,
             status,
-            formProgress,
+            formProgress: vcmsFormProgress,
+            uploadedVcmsDocsCount,
+            vcmsRequiredDocsCount,
+            vcmsMandatoryDocsCount,
+            vcmsAnsweredCount,
+            vcmsTotalQuestionsCount,
+            vcmsFormProgress,
             documents: docs,
             formDataJson: a.formDataJson || {},
           });
@@ -600,10 +754,55 @@ async function getCorporateBatches(userId) {
 
     return {
       ...b,
+      vcmsPurposeId,
+      vcmsRequiredDocsCount,
+      vcmsMandatoryDocsCount,
+      vcmsRequiredDocConfigs: purposeDocs,
+      vcmsTotalQuestionsCount,
       totalEmployees: allApplicants.length,
       employees: allApplicants,
     };
   });
+}
+
+async function getCorporateBatchById(batchId, corporateUserId, isStaff = false) {
+  const batch = await prisma.groupBatch.findUnique({
+    where: { id: batchId },
+    include: {
+      dossiers: {
+        include: {
+          country: true,
+          visaType: true,
+          visaPurpose: true,
+          configurationVersion: { select: { id: true, versionNumber: true } },
+          applicants: {
+            include: { documents: true, services: true },
+          },
+          documents: true,
+          services: true,
+        },
+      },
+      appointments: { include: { timeSlot: true } },
+      invoices: true,
+    },
+  });
+
+  if (!batch) {
+    const error = new Error('Batch not found');
+    error.statusCode = 404;
+    throw error;
+  }
+
+  if (!isStaff && batch.userId !== corporateUserId) {
+    const error = new Error('Access denied to this batch');
+    error.statusCode = 403;
+    throw error;
+  }
+
+  return {
+    ...batch,
+    dossierId: batch.dossiers?.[0]?.id || null,
+  };
 }
 
 async function submitBatch(corporateUserId, batchId) {
@@ -628,10 +827,14 @@ async function submitBatch(corporateUserId, batchId) {
   };
 }
 
-async function updateCorporateBatch(corporateUserId, batchId, { name, packageTier, package: pkg }) {
+async function updateCorporateBatch(
+  corporateUserId,
+  batchId,
+  { name, packageTier, package: pkg, destination, countryId, visaTypeId, visaPurposeId, duration, projectReason } = {}
+) {
   const batch = await prisma.groupBatch.findFirst({
     where: { id: batchId, userId: corporateUserId, portalType: 'CORPORATE' },
-    include: { dossiers: { include: { applicants: true } } },
+    include: { dossiers: { include: { applicants: true, visaType: true, visaPurpose: true } } },
   });
   if (!batch) {
     const error = new Error('Batch not found or unauthorized');
@@ -644,22 +847,56 @@ async function updateCorporateBatch(corporateUserId, batchId, { name, packageTie
     where: { id: batchId },
     data: {
       name: name !== undefined ? name : batch.name,
+      ...(destination !== undefined ? { destination } : {}),
+      ...(duration !== undefined ? { duration } : {}),
+      ...(projectReason !== undefined ? { projectReason } : {}),
       ...(nextPkg ? { packageTier: String(nextPkg).toLowerCase() } : {}),
     },
   });
 
-  if (nextPkg) {
+  const destOrVcmsChanged =
+    destination !== undefined ||
+    countryId !== undefined ||
+    visaTypeId !== undefined ||
+    visaPurposeId !== undefined;
+
+  let primaryDossier = batch.dossiers[0] || null;
+  if (destOrVcmsChanged && primaryDossier && primaryDossier.paymentStatus !== 'PAID') {
+    const resolved = await resolveCorporateCountryAndVcmsInTx(prisma, {
+      destination: updatedBatch.destination,
+      countryId: countryId || undefined,
+      visaTypeId: visaTypeId || undefined,
+      visaPurposeId: visaPurposeId || undefined,
+      duration: updatedBatch.duration,
+      projectReason: updatedBatch.projectReason,
+    });
+    primaryDossier = await prisma.dossier.update({
+      where: { id: primaryDossier.id },
+      data: {
+        countryId: resolved.country.id,
+        visaCategoryId: resolved.category.id,
+        visaTypeId: resolved.resolvedVisaType?.id || null,
+        visaPurposeId: resolved.resolvedVisaPurpose?.id || null,
+        configurationVersionId: resolved.configurationVersionId || null,
+      },
+      include: { applicants: true, visaType: true, visaPurpose: true },
+    });
+  }
+
+  if (nextPkg || destOrVcmsChanged) {
     const catalog = await getPricingCatalog();
     const allApps = batch.dossiers.flatMap((d) => d.applicants || []);
     const paxCount = Math.max(1, allApps.length);
+    const baseConsularFee =
+      primaryDossier?.visaPurpose?.consularFeeOverride ?? primaryDossier?.visaType?.defaultFeeEur;
     const fees = calculatePortalFees({
       portalType: 'CORPORATE',
       paxCount,
-      activePackage: String(nextPkg).toLowerCase(),
-      duration: batch.duration || 'short',
+      activePackage: String(nextPkg || updatedBatch.packageTier || 'standard').toLowerCase(),
+      duration: updatedBatch.duration || 'short',
+      baseConsularFee: baseConsularFee !== undefined && baseConsularFee !== null ? Number(baseConsularFee) : undefined,
       catalog,
     });
-    const primaryDossier = batch.dossiers[0];
     if (primaryDossier && primaryDossier.paymentStatus !== 'PAID') {
       await prisma.dossier.update({
         where: { id: primaryDossier.id },
@@ -800,11 +1037,34 @@ async function addEmployeeToBatch(corporateUserId, batchId, employeeData) {
   }
 
   return await prisma.$transaction(async (tx) => {
-    // 1. Get or create dossier for this batch
+    const catalog = await getPricingCatalog(tx);
+
+    // 1. Get or create dossier for this batch with accurate Country & VCMS resolution
     let dossier = batch.dossiers?.[0];
     if (!dossier) {
-      let country = await tx.country.findFirst();
-      let category = await tx.visaCategory.findFirst({ where: { countryId: country.id } });
+      const {
+        country,
+        category,
+        resolvedVisaType,
+        resolvedVisaPurpose,
+        configurationVersionId,
+      } = await resolveCorporateCountryAndVcmsInTx(tx, {
+        destination: batch.destination,
+        duration: batch.duration,
+        projectReason: batch.projectReason,
+      });
+
+      const baseConsularFee =
+        resolvedVisaPurpose?.consularFeeOverride ?? resolvedVisaType?.defaultFeeEur;
+      const initFees = calculatePortalFees({
+        portalType: 'CORPORATE',
+        paxCount: 1,
+        activePackage: batch.packageTier || 'standard',
+        duration: batch.duration || 'short',
+        baseConsularFee: baseConsularFee !== undefined && baseConsularFee !== null ? Number(baseConsularFee) : undefined,
+        catalog,
+      });
+
       dossier = await tx.dossier.create({
         data: {
           dossierNumber: `BCH-${batch.code}-${Date.now().toString().slice(-4)}`,
@@ -813,7 +1073,13 @@ async function addEmployeeToBatch(corporateUserId, batchId, employeeData) {
           groupBatchId: batch.id,
           countryId: country.id,
           visaCategoryId: category.id,
-          totalAmount: 145.0,
+          visaTypeId: resolvedVisaType?.id || null,
+          visaPurposeId: resolvedVisaPurpose?.id || null,
+          configurationVersionId: configurationVersionId || null,
+          governmentFee: initFees.govFeePerPax,
+          serviceFee: initFees.serviceFeePerPaxForDossier,
+          extraServicesFee: initFees.extraServicesTotalForDossier,
+          totalAmount: initFees.grandTotalEur,
           currentStep: 1,
           status: 'RECEIVED',
         },
@@ -823,6 +1089,7 @@ async function addEmployeeToBatch(corporateUserId, batchId, employeeData) {
     const passportNumber = employeeData.passportNumber || `P${Math.floor(1000000 + Math.random() * 9000000)}`;
 
     // 2. Create applicant under dossier
+    const existingAppCount = await tx.applicant.count({ where: { dossierId: dossier.id } });
     const applicant = await tx.applicant.create({
       data: {
         dossierId: dossier.id,
@@ -831,6 +1098,8 @@ async function addEmployeeToBatch(corporateUserId, batchId, employeeData) {
         passportNumber,
         birthDate: employeeData.dob ? new Date(employeeData.dob) : null,
         nationality: employeeData.nationality || 'AZ',
+        familyRole: existingAppCount === 0 ? 'PRIMARY' : 'OTHER',
+        displayOrder: existingAppCount,
         formDataJson: {
           department: employeeData.department || 'General',
           jobTitle: employeeData.role || employeeData.jobTitle || 'Specialist',
@@ -864,17 +1133,37 @@ async function addEmployeeToBatch(corporateUserId, batchId, employeeData) {
       });
     }
 
-    // 4. Update dossier totals
+    // 4. Recalculate dossier totals dynamically via Admin pricing catalog (for unpaid dossiers)
     const currentApplicants = await tx.applicant.count({ where: { dossierId: dossier.id } });
-    const consularFeePP = 145.0;
-    const newTotal = consularFeePP * currentApplicants;
-    await tx.dossier.update({
-      where: { id: dossier.id },
-      data: {
-        totalAmount: newTotal,
-        governmentFee: newTotal,
-      },
-    });
+    if (dossier.paymentStatus !== 'PAID') {
+      const dossierMeta = await tx.dossier.findUnique({
+        where: { id: dossier.id },
+        include: { visaType: true, visaPurpose: true },
+      });
+      const baseConsularFee =
+        dossierMeta?.visaPurpose?.consularFeeOverride ?? dossierMeta?.visaType?.defaultFeeEur;
+      const fees = calculatePortalFees({
+        portalType: 'CORPORATE',
+        paxCount: Math.max(1, currentApplicants),
+        activePackage: batch.packageTier || 'standard',
+        duration: batch.duration || 'short',
+        baseConsularFee: baseConsularFee !== undefined && baseConsularFee !== null ? Number(baseConsularFee) : undefined,
+        catalog,
+      });
+      await tx.dossier.update({
+        where: { id: dossier.id },
+        data: {
+          governmentFee: fees.govFeePerPax,
+          serviceFee: fees.serviceFeePerPaxForDossier,
+          extraServicesFee: fees.extraServicesTotalForDossier,
+          totalAmount: fees.grandTotalEur,
+        },
+      });
+      await tx.corporateInvoice.updateMany({
+        where: { groupBatchId: batch.id, status: 'PENDING' },
+        data: { amount: fees.grandTotalEur },
+      });
+    }
 
     // 5. Update appointment bookedCount if exists
     for (const appt of batch.appointments) {
@@ -899,7 +1188,7 @@ async function removeEmployeeFromBatch(corporateUserId, batchId, employeeId) {
     where: { id: batchId, userId: corporateUserId, portalType: 'CORPORATE' },
     include: {
       dossiers: {
-        include: { applicants: true },
+        include: { applicants: true, visaType: true, visaPurpose: true },
       },
       appointments: true,
     },
@@ -924,6 +1213,7 @@ async function removeEmployeeFromBatch(corporateUserId, batchId, employeeId) {
 
   return await prisma.$transaction(async (tx) => {
     // 1. Delete applicant documents and additional services
+    await tx.applicantQuestionAnswer.deleteMany({ where: { applicantId: targetApplicant.id } });
     await tx.applicantDocument.deleteMany({ where: { applicantId: targetApplicant.id } });
     await tx.additionalService.deleteMany({ where: { applicantId: targetApplicant.id } });
     await tx.applicant.delete({ where: { id: targetApplicant.id } });
@@ -938,16 +1228,34 @@ async function removeEmployeeFromBatch(corporateUserId, batchId, employeeId) {
       }
     }
 
-    // 3. Recalculate dossier totals
+    // 3. Recalculate dossier totals dynamically via Admin pricing catalog (for unpaid dossiers)
     const remainingCount = await tx.applicant.count({ where: { dossierId: dossier.id } });
-    const newTotal = 145.0 * Math.max(1, remainingCount);
-    await tx.dossier.update({
-      where: { id: dossier.id },
-      data: {
-        totalAmount: newTotal,
-        governmentFee: newTotal,
-      },
-    });
+    if (dossier.paymentStatus !== 'PAID') {
+      const catalog = await getPricingCatalog(tx);
+      const baseConsularFee =
+        dossier?.visaPurpose?.consularFeeOverride ?? dossier?.visaType?.defaultFeeEur;
+      const fees = calculatePortalFees({
+        portalType: 'CORPORATE',
+        paxCount: Math.max(1, remainingCount),
+        activePackage: batch.packageTier || 'standard',
+        duration: batch.duration || 'short',
+        baseConsularFee: baseConsularFee !== undefined && baseConsularFee !== null ? Number(baseConsularFee) : undefined,
+        catalog,
+      });
+      await tx.dossier.update({
+        where: { id: dossier.id },
+        data: {
+          governmentFee: fees.govFeePerPax,
+          serviceFee: fees.serviceFeePerPaxForDossier,
+          extraServicesFee: fees.extraServicesTotalForDossier,
+          totalAmount: fees.grandTotalEur,
+        },
+      });
+      await tx.corporateInvoice.updateMany({
+        where: { groupBatchId: batch.id, status: 'PENDING' },
+        data: { amount: fees.grandTotalEur },
+      });
+    }
 
     return {
       success: true,
@@ -958,8 +1266,10 @@ async function removeEmployeeFromBatch(corporateUserId, batchId, employeeId) {
 }
 
 module.exports = {
+  resolveCorporateCountryAndVcmsInTx,
   createBatch,
   getCorporateBatches,
+  getCorporateBatchById,
   submitBatch,
   updateCorporateBatch,
   deleteCorporateBatch,

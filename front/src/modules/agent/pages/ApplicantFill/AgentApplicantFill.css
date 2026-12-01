@@ -304,3 +304,225 @@
         justify-content: center;
     }
 }
+
+
+/* --- VCMS Country-Specific Self-Fill Enhancements --- */
+.self-fill-section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+}
+
+.self-fill-progress-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 14px;
+    border-radius: 99px;
+    background: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    color: #1E40AF;
+    font-size: 0.82rem;
+    font-weight: 600;
+}
+
+.self-fill-progress-pill strong {
+    font-weight: 800;
+}
+
+.self-fill-cat-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 20px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #E2E8F0;
+}
+
+.self-fill-cat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    border: 1px solid #E2E8F0;
+    background: #F8FAFC;
+    color: #334155;
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+
+.self-fill-cat-pill:hover {
+    border-color: #93C5FD;
+    background: #EFF6FF;
+}
+
+.self-fill-cat-pill.active {
+    background: #1E3A8A;
+    border-color: #1E3A8A;
+    color: #FFFFFF;
+}
+
+.self-fill-cat-pill.completed:not(.active) {
+    border-color: #A7F3D0;
+    background: #ECFDF5;
+    color: #065F46;
+}
+
+.cat-pill-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    font-size: 0.74rem;
+    font-weight: 800;
+    background: rgba(15, 23, 42, 0.08);
+}
+
+.self-fill-cat-pill.active .cat-pill-num {
+    background: rgba(255, 255, 255, 0.22);
+}
+
+.cat-pill-ratio {
+    font-size: 0.74rem;
+    opacity: 0.8;
+}
+
+.self-fill-vcms-stage {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+}
+
+.self-fill-step-nav {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding-top: 14px;
+    border-top: 1px solid #E2E8F0;
+}
+
+.btn-step-nav-secondary,
+.btn-step-nav-primary {
+    padding: 9px 18px;
+    border-radius: 8px;
+    font-size: 0.85rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+
+.btn-step-nav-secondary {
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    color: #334155;
+}
+
+.btn-step-nav-primary {
+    background: #2563EB;
+    border: none;
+    color: #FFFFFF;
+}
+
+.btn-step-nav-secondary:disabled,
+.btn-step-nav-primary:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.step-nav-indicator {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: #64748B;
+}
+
+.self-fill-empty-box {
+    padding: 28px 20px;
+    border-radius: 12px;
+    border: 1px dashed #CBD5E1;
+    background: #F8FAFC;
+    text-align: center;
+}
+
+.self-fill-empty-box strong {
+    display: block;
+    color: #0F172A;
+    font-size: 0.96rem;
+    margin-bottom: 6px;
+}
+
+.self-fill-empty-box p {
+    margin: 0;
+    color: #64748B;
+    font-size: 0.86rem;
+}
+
+.self-fill-doc-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.self-fill-req-pill {
+    font-size: 0.68rem;
+    font-weight: 800;
+    padding: 2px 7px;
+    border-radius: 5px;
+    text-transform: uppercase;
+}
+
+.self-fill-req-pill.mandatory {
+    background: #FEF3C7;
+    color: #92400E;
+}
+
+.self-fill-req-pill.optional {
+    background: #F1F5F9;
+    color: #475569;
+}
+
+.self-fill-status-pill {
+    font-size: 0.7rem;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 5px;
+}
+
+.self-fill-status-pill.verified {
+    background: #ECFDF5;
+    color: #059669;
+}
+
+.self-fill-status-pill.rejected {
+    background: #FEF2F2;
+    color: #DC2626;
+}
+
+.self-fill-doc-note {
+    margin-top: 6px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: #FEF2F2;
+    border: 1px solid #FECACA;
+    color: #991B1B;
+    font-size: 0.78rem;
+}
+
+.self-fill-uploaded-file {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.76rem;
+    color: #16A34A;
+    margin-top: 4px;
+    font-weight: 600;
+}

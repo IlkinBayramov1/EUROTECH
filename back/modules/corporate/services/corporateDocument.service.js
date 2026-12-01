@@ -1,5 +1,6 @@
 const prisma = require('../../../config/db');
 const pdfUtil = require('../../../utils/pdf.util');
+const vcmsService = require('../../vcms/services/vcms.service');
 
 async function getCorporateDashboardStats(corporateUserId) {
   const batches = await prisma.groupBatch.findMany({
@@ -7,6 +8,7 @@ async function getCorporateDashboardStats(corporateUserId) {
     include: {
       dossiers: {
         include: {
+          country: true,
           applicants: {
             include: { documents: true },
           },
@@ -18,6 +20,37 @@ async function getCorporateDashboardStats(corporateUserId) {
     orderBy: { createdAt: 'desc' },
   });
 
+  // Resolve real country VCMS required document counts per batch (no hardcoded 4)
+  const batchPurposeMap = new Map();
+  const distinctPurposeIds = new Set();
+  for (const b of batches) {
+    const pd = b.dossiers?.[0] || null;
+    let pId = pd?.visaPurposeId || null;
+    if (!pId && pd) {
+      pId = await vcmsService.resolveActivePurposeIdForDossier({ ...pd, groupBatch: b });
+    }
+    if (pId) {
+      batchPurposeMap.set(b.id, pId);
+      distinctPurposeIds.add(pId);
+    }
+  }
+
+  const docCountByPurposeId = new Map();
+  if (distinctPurposeIds.size > 0) {
+    const rows = await prisma.purposeDocumentConfig.groupBy({
+      by: ['visaPurposeId'],
+      where: {
+        visaPurposeId: { in: Array.from(distinctPurposeIds) },
+        isActive: true,
+        globalDocument: { status: 'ACTIVE' },
+      },
+      _count: { id: true },
+    });
+    for (const r of rows) {
+      docCountByPurposeId.set(r.visaPurposeId, r._count?.id || 0);
+    }
+  }
+
   const activeBatchesCount = batches.filter(
     (b) => b.status === 'DRAFT' || b.status === 'PROCESSING' || b.status === 'READY'
   ).length;
@@ -25,12 +58,14 @@ async function getCorporateDashboardStats(corporateUserId) {
   let totalApplicants = 0;
   let totalMissingDocs = 0;
   for (const b of batches) {
+    const pId = batchPurposeMap.get(b.id);
+    const expectedDocsPerEmp = pId ? (docCountByPurposeId.get(pId) ?? 0) : 0;
     for (const d of b.dossiers) {
       for (const app of d.applicants) {
         totalApplicants++;
         const docCount = (app.documents || []).length;
-        if (docCount < 4) {
-          totalMissingDocs += (4 - docCount);
+        if (expectedDocsPerEmp > 0 && docCount < expectedDocsPerEmp) {
+          totalMissingDocs += expectedDocsPerEmp - docCount;
         }
       }
     }
@@ -106,8 +141,12 @@ async function getCorporateDashboardStats(corporateUserId) {
         totalDocs += (app.documents || []).length;
       }
     }
-    const targetDocs = Math.max(1, empCount * 4);
-    const readiness = Math.min(100, Math.round((totalDocs / targetDocs) * 100));
+    const pId = batchPurposeMap.get(b.id);
+    const expectedPerEmp = pId ? (docCountByPurposeId.get(pId) ?? 0) : 0;
+    const targetDocs = expectedPerEmp > 0 ? Math.max(1, empCount * expectedPerEmp) : Math.max(1, totalDocs);
+    const readiness = expectedPerEmp > 0
+      ? Math.min(100, Math.round((totalDocs / targetDocs) * 100))
+      : totalDocs > 0 ? 100 : 0;
 
     return {
       id: b.id,

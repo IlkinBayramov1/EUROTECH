@@ -301,6 +301,17 @@ async function getExecutiveAnalytics({ range: rawRange = '30D', portalType: rawP
   const todayKey = formatDayKey(todayUtc);
   const next14dKey = formatDayKey(new Date(todayUtc.getTime() + 13 * 86400 * 1000));
 
+  const partialWarnings = [];
+  const safeQuery = async (label, queryPromise, fallback) => {
+    try {
+      return await queryPromise;
+    } catch (err) {
+      console.error(`[AdminAnalytics] Sub-query "${label}" failed:`, err?.message || err);
+      partialWarnings.push(label);
+      return fallback;
+    }
+  };
+
   const [
     allDossiersLite,
     currentDossiers,
@@ -317,135 +328,187 @@ async function getExecutiveAnalytics({ range: rawRange = '30D', portalType: rawP
     allUsers,
   ] = await Promise.all([
     // 1. All-time live pipeline counts (filtered by portal if selected)
-    prisma.dossier.findMany({
-      where: dossierPortalWhere,
-      select: { id: true, status: true, portalType: true, updatedAt: true },
-    }),
+    safeQuery(
+      'allDossiersLite',
+      prisma.dossier.findMany({
+        where: dossierPortalWhere,
+        select: { id: true, status: true, portalType: true, updatedAt: true },
+      }),
+      []
+    ),
 
     // 2. Dossiers created in selected date range
-    prisma.dossier.findMany({
-      where: { ...dossierPortalWhere, ...currentRangeWhere },
-      select: {
-        id: true,
-        status: true,
-        portalType: true,
-        paymentStatus: true,
-        totalAmount: true,
-        discountAmount: true,
-        countryId: true,
-        createdAt: true,
-        updatedAt: true,
-        country: { select: { id: true, code: true, nameEn: true, nameAz: true } },
-        _count: { select: { applicants: true } },
-      },
-    }),
+    safeQuery(
+      'currentDossiers',
+      prisma.dossier.findMany({
+        where: { ...dossierPortalWhere, ...currentRangeWhere },
+        select: {
+          id: true,
+          status: true,
+          portalType: true,
+          paymentStatus: true,
+          totalAmount: true,
+          discountAmount: true,
+          countryId: true,
+          createdAt: true,
+          updatedAt: true,
+          country: { select: { id: true, code: true, nameEn: true, nameAz: true } },
+          _count: { select: { applicants: true } },
+        },
+      }),
+      []
+    ),
 
     // 3. Previous period dossier count (for trend delta)
     prevRangeWhere
-      ? prisma.dossier.count({ where: { ...dossierPortalWhere, ...prevRangeWhere } })
+      ? safeQuery(
+          'prevDossiersCount',
+          prisma.dossier.count({ where: { ...dossierPortalWhere, ...prevRangeWhere } }),
+          0
+        )
       : Promise.resolve(0),
 
     // 4. All PAID/REFUNDED transactions (lean selection for accurate EUR net revenue, time-series & channel breakdown)
-    prisma.transaction.findMany({
-      where: { status: { in: ['PAID', 'REFUNDED'] } },
-      select: {
-        id: true,
-        dossierId: true,
-        amount: true,
-        currency: true,
-        status: true,
-        paymentProvider: true,
-        orderReference: true,
-        metadataJson: true,
-        createdAt: true,
-        dossier: { select: { id: true, portalType: true, countryId: true } },
-        user: { select: { role: true } },
-      },
-    }),
+    safeQuery(
+      'allSettledTxs',
+      prisma.transaction.findMany({
+        where: { status: { in: ['PAID', 'REFUNDED'] } },
+        select: {
+          id: true,
+          dossierId: true,
+          amount: true,
+          currency: true,
+          status: true,
+          paymentProvider: true,
+          orderReference: true,
+          metadataJson: true,
+          createdAt: true,
+          dossier: { select: { id: true, portalType: true, countryId: true } },
+          user: { select: { role: true } },
+        },
+      }),
+      []
+    ),
 
     // 5. Document verification health
-    prisma.applicantDocument.groupBy({
-      by: ['status'],
-      _count: { id: true },
-    }),
+    safeQuery(
+      'docStatusGroups',
+      prisma.applicantDocument.groupBy({
+        by: ['status'],
+        _count: { id: true },
+      }),
+      []
+    ),
 
     // 6. Pending Bank Slips
-    prisma.bankPaymentReceipt.findMany({
-      where: { status: 'PENDING' },
-      select: { id: true, amount: true, currency: true },
-    }),
+    safeQuery(
+      'pendingBankSlips',
+      prisma.bankPaymentReceipt.findMany({
+        where: { status: 'PENDING' },
+        select: { id: true, amount: true, currency: true },
+      }),
+      []
+    ),
 
     // 7. Pending Agent Payouts
-    prisma.payoutRequest.findMany({
-      where: { status: 'PENDING' },
-      select: { id: true, amount: true },
-    }),
+    safeQuery(
+      'pendingPayouts',
+      prisma.payoutRequest.findMany({
+        where: { status: 'PENDING' },
+        select: { id: true, amount: true },
+      }),
+      []
+    ),
 
     // 8. All User Wallets (Treasury float liability)
-    prisma.wallet.findMany({
-      select: {
-        balance: true,
-        pendingBalance: true,
-        user: { select: { role: true } },
-      },
-    }),
+    safeQuery(
+      'walletsWithRoles',
+      prisma.wallet.findMany({
+        select: {
+          balance: true,
+          pendingBalance: true,
+          user: { select: { role: true } },
+        },
+      }),
+      []
+    ),
 
     // 9. Appointments summary
-    prisma.appointment.findMany({
-      select: {
-        id: true,
-        status: true,
-        groupSize: true,
-        createdAt: true,
-        timeSlot: { select: { date: true, slotDate: true } },
-      },
-    }),
+    safeQuery(
+      'allAppointments',
+      prisma.appointment.findMany({
+        select: {
+          id: true,
+          status: true,
+          groupSize: true,
+          createdAt: true,
+          timeSlot: { select: { date: true, slotDate: true } },
+        },
+      }),
+      []
+    ),
 
     // 10. Published upcoming TimeSlots (next 14 days, excluding DRAFT)
-    prisma.timeSlot.findMany({
-      where: {
-        isActive: true,
-        slotStatus: { in: ['AVAILABLE', 'FULL'] },
-        OR: [
-          { slotDate: { gte: todayKey, lte: next14dKey } },
-          { date: { gte: todayUtc, lt: next14dEnd } },
-        ],
-      },
-      select: {
-        id: true,
-        date: true,
-        slotDate: true,
-        capacity: true,
-        bookedCount: true,
-        slotStatus: true,
-      },
-    }),
+    safeQuery(
+      'upcomingSlots',
+      prisma.timeSlot.findMany({
+        where: {
+          isActive: true,
+          slotStatus: { in: ['AVAILABLE', 'FULL'] },
+          OR: [
+            { slotDate: { gte: todayKey, lte: next14dKey } },
+            { date: { gte: todayUtc, lt: next14dEnd } },
+          ],
+        },
+        select: {
+          id: true,
+          date: true,
+          slotDate: true,
+          capacity: true,
+          bookedCount: true,
+          slotStatus: true,
+        },
+      }),
+      []
+    ),
 
     // 11. Active promo codes count
-    prisma.promoCode.count({ where: { status: 'ACTIVE' } }),
+    safeQuery(
+      'activePromoCount',
+      prisma.promoCode.count({ where: { status: 'ACTIVE' } }),
+      0
+    ),
 
     // 12. Applied promo redemptions in selected range
-    prisma.promoCodeRedemption.findMany({
-      where: {
-        status: 'APPLIED',
-        ...(portalFilter !== 'ALL' ? { portalType: portalFilter } : {}),
-        ...(startDate ? { confirmedAt: { gte: startDate, lte: endDate } } : {}),
-      },
-      select: {
-        id: true,
-        promoCodeId: true,
-        promoCodeSnapshot: true,
-        originalAmountEur: true,
-        discountAmountEur: true,
-        finalAmountEur: true,
-        portalType: true,
-      },
-    }),
+    safeQuery(
+      'appliedRedemptions',
+      prisma.promoCodeRedemption.findMany({
+        where: {
+          status: 'APPLIED',
+          ...(portalFilter !== 'ALL' ? { portalType: portalFilter } : {}),
+          ...(startDate ? { confirmedAt: { gte: startDate, lte: endDate } } : {}),
+        },
+        select: {
+          id: true,
+          promoCodeId: true,
+          promoCodeSnapshot: true,
+          originalAmountEur: true,
+          discountAmountEur: true,
+          finalAmountEur: true,
+          portalType: true,
+        },
+      }),
+      []
+    ),
 
     // 13. Users breakdown & growth
-    prisma.user.findMany({
-      select: { id: true, role: true, createdAt: true },
-    }),
+    safeQuery(
+      'allUsers',
+      prisma.user.findMany({
+        select: { id: true, role: true, createdAt: true },
+      }),
+      []
+    ),
   ]);
 
   // --- Filter non-topup transactions by portal & window ---
@@ -859,6 +922,7 @@ async function getExecutiveAnalytics({ range: rawRange = '30D', portalType: rawP
       granularity,
       eurToAznRate,
       generatedAt: endDate.toISOString(),
+      ...(partialWarnings.length > 0 ? { partialWarnings } : {}),
     },
     // Backward-compatible summary keys
     summary: {

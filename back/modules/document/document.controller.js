@@ -14,6 +14,7 @@ async function uploadDocument(req, res, next) {
       requiredDocumentType,
       purposeDocumentConfigId,
       globalDocumentCode,
+      additionalDocumentRequestId,
       isMandatory,
       isSharedWithFamily,
     } = req.body;
@@ -23,6 +24,7 @@ async function uploadDocument(req, res, next) {
       requiredDocumentType,
       purposeDocumentConfigId,
       globalDocumentCode,
+      additionalDocumentRequestId,
       isMandatory,
       isSharedWithFamily,
       file: req.file,
@@ -177,6 +179,83 @@ async function getPresignedDownloadUrl(req, res) {
   }
 }
 
+async function listAdditionalDocumentRequests(req, res) {
+  try {
+    const { dossierId } = req.params;
+    const requests = await documentService.listAdditionalDocumentRequests(dossierId, req.user);
+    return ApiResponse.success(res, { requests }, 'Additional document requests retrieved');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
+async function createAdditionalDocumentRequests(req, res) {
+  try {
+    const { dossierId } = req.params;
+    const {
+      applicantId,
+      applicantIds,
+      title,
+      description,
+      isMandatory,
+      dueDate,
+      sendNotification,
+      markDossierNeedsCorrection,
+    } = req.body || {};
+
+    const result = await documentService.createAdditionalDocumentRequests({
+      dossierId,
+      applicantId,
+      applicantIds,
+      title,
+      description,
+      isMandatory,
+      dueDate,
+      sendNotification,
+      markDossierNeedsCorrection,
+      requestedByUserId: req.user.id,
+    });
+
+    return ApiResponse.success(res, result, 'Additional document request sent successfully', 201);
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
+async function updateAdditionalDocumentRequest(req, res) {
+  try {
+    const { requestId } = req.params;
+    const request = await documentService.updateAdditionalDocumentRequest(
+      requestId,
+      req.body || {},
+      req.user.id
+    );
+    return ApiResponse.success(res, { request }, 'Additional document request updated');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
+async function resendAdditionalDocumentNotification(req, res) {
+  try {
+    const { requestId } = req.params;
+    const request = await documentService.resendAdditionalDocumentNotification(requestId, req.user.id);
+    return ApiResponse.success(res, { request }, 'Reminder notification sent successfully');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
+async function deleteAdditionalDocumentRequest(req, res) {
+  try {
+    const { requestId } = req.params;
+    const result = await documentService.deleteAdditionalDocumentRequest(requestId, req.user.id);
+    return ApiResponse.success(res, result, 'Additional document request deleted');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
 module.exports = {
   uploadDocument,
   reviewDocument,
@@ -188,6 +267,11 @@ module.exports = {
   toggleFamilySharing,
   getPresignedUploadUrl,
   getPresignedDownloadUrl,
+  listAdditionalDocumentRequests,
+  createAdditionalDocumentRequests,
+  updateAdditionalDocumentRequest,
+  resendAdditionalDocumentNotification,
+  deleteAdditionalDocumentRequest,
 };
 
 

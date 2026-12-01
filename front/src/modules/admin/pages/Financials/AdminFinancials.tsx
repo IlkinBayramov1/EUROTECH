@@ -89,6 +89,7 @@ export default function AdminFinancials() {
   // Bank Slips State
   const [bankSlips, setBankSlips] = useState<BankSlipItem[]>([]);
   const [slipFilter, setSlipFilter] = useState<string>('ALL');
+  const [slipSearch, setSlipSearch] = useState<string>('');
   const [selectedSlip, setSelectedSlip] = useState<BankSlipItem | null>(null);
   const [reviewNotes, setReviewNotes] = useState('');
   const [isSubmittingSlip, setIsSubmittingSlip] = useState(false);
@@ -108,6 +109,7 @@ export default function AdminFinancials() {
   // Agent Payouts State
   const [agentPayouts, setAgentPayouts] = useState<AgentPayoutItem[]>([]);
   const [payoutFilter, setPayoutFilter] = useState<string>('ALL');
+  const [payoutSearch, setPayoutSearch] = useState<string>('');
   const [isProcessingPayout, setIsProcessingPayout] = useState(false);
 
   // Cron Monitor State
@@ -282,14 +284,32 @@ export default function AdminFinancials() {
   };
 
   const filteredSlips = bankSlips.filter((s) => {
-    if (slipFilter === 'ALL') return true;
-    const st = (s.status === 'VERIFIED' ? 'APPROVED' : s.status);
-    return st === slipFilter;
+    if (slipFilter !== 'ALL') {
+      const st = s.status === 'VERIFIED' ? 'APPROVED' : s.status;
+      if (st !== slipFilter) return false;
+    }
+    const q = slipSearch.trim().toLowerCase();
+    if (!q) return true;
+    return [
+      s.senderName,
+      s.applicantName,
+      s.email,
+      s.bankName,
+      s.referenceCode,
+      s.dossierNumber,
+      s.groupBatchCode,
+      s.promoCode,
+      s.fileName,
+    ].some((v) => String(v || '').toLowerCase().includes(q));
   });
 
   const filteredPayouts = agentPayouts.filter((p) => {
-    if (payoutFilter === 'ALL') return true;
-    return p.status === payoutFilter;
+    if (payoutFilter !== 'ALL' && p.status !== payoutFilter) return false;
+    const q = payoutSearch.trim().toLowerCase();
+    if (!q) return true;
+    return [p.agentName, p.companyName, p.email, p.bankName, p.iban, p.swiftBic].some((v) =>
+      String(v || '').toLowerCase().includes(q)
+    );
   });
 
   const pendingSlipsCount = bankSlips.filter((s) => s.status === 'PENDING' || s.status === 'PENDING_REVIEW').length;
@@ -381,6 +401,20 @@ export default function AdminFinancials() {
                 Rejected ({bankSlips.filter((s) => s.status === 'REJECTED').length})
               </button>
             </div>
+            <input
+              type="text"
+              className="wallet-search-input"
+              placeholder="Search sender, email, dossier, group, or reference..."
+              value={slipSearch}
+              onChange={(e) => setSlipSearch(e.target.value)}
+              style={{
+                minWidth: 260,
+                padding: '8px 12px',
+                borderRadius: 8,
+                border: '1px solid #CBD5E1',
+                fontSize: '0.84rem',
+              }}
+            />
           </div>
 
           {loading ? (
@@ -671,6 +705,20 @@ export default function AdminFinancials() {
                 Rejected / Refunded ({agentPayouts.filter((p) => p.status === 'REJECTED').length})
               </button>
             </div>
+            <input
+              type="text"
+              className="wallet-search-input"
+              placeholder="Search agent, agency, email, bank, or IBAN..."
+              value={payoutSearch}
+              onChange={(e) => setPayoutSearch(e.target.value)}
+              style={{
+                minWidth: 260,
+                padding: '8px 12px',
+                borderRadius: 8,
+                border: '1px solid #CBD5E1',
+                fontSize: '0.84rem',
+              }}
+            />
           </div>
 
           {loading ? (

@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { vcmsApi, EXCLUDED_DATE_REASONS } from '../../api/vcmsApi';
 import '../../styles/vcms.css';
 
@@ -12,10 +12,18 @@ type AppointmentSubTab =
   | 'BOOKINGS';
 
 export default function AdminAppointmentsPage() {
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const initialCountryId = searchParams.get('countryId') || '';
+  const urlTab = (searchParams.get('tab') || '').toUpperCase();
+  const urlSearch = searchParams.get('search') || '';
 
-  const [subTab, setSubTab] = useState<AppointmentSubTab>('CALENDAR');
+  const [subTab, setSubTab] = useState<AppointmentSubTab>(
+    urlTab === 'BOOKINGS' ? 'BOOKINGS' : 'CALENDAR'
+  );
+  const [bookingSearch, setBookingSearch] = useState<string>(urlSearch);
+  const [bookingStatusFilter, setBookingStatusFilter] = useState<string>('ALL');
+  const [expandedBookingIds, setExpandedBookingIds] = useState<Record<string, boolean>>({});
   const [providerKindFilter, setProviderKindFilter] = useState<'ALL' | 'EMBASSY' | 'VISA_APPLICATION_CENTRE'>('ALL');
   const [toast, setToast] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
@@ -179,7 +187,9 @@ export default function AdminAppointmentsPage() {
           monthKey,
         }),
         vcmsApi.listBookings({
-          countryId: selectedCountryId || undefined,
+          countryId: bookingSearch.trim() ? undefined : selectedCountryId || undefined,
+          status: bookingStatusFilter !== 'ALL' ? bookingStatusFilter : undefined,
+          search: bookingSearch.trim() || undefined,
         }),
       ]);
       setCalendarData(calRes.data);
@@ -200,9 +210,31 @@ export default function AdminAppointmentsPage() {
     loadReferenceData();
   }, []);
 
+  // Sync URL query params (?tab=BOOKINGS&search=...) when navigating from Global Search
   useEffect(() => {
-    loadCalendarAndSchedules();
-  }, [selectedCountryId, selectedProviderId, selectedVisaTypeId, selectedPurposeId, monthKey, slotStatusFilter]);
+    if (urlTab === 'BOOKINGS') {
+      setSubTab('BOOKINGS');
+    }
+    if (urlSearch) {
+      setBookingSearch(urlSearch);
+    }
+  }, [urlTab, urlSearch]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      loadCalendarAndSchedules();
+    }, bookingSearch ? 220 : 0);
+    return () => window.clearTimeout(timer);
+  }, [
+    selectedCountryId,
+    selectedProviderId,
+    selectedVisaTypeId,
+    selectedPurposeId,
+    monthKey,
+    slotStatusFilter,
+    bookingSearch,
+    bookingStatusFilter,
+  ]);
 
   const activeCountry = useMemo(
     () => countries.find((c) => c.id === selectedCountryId) || countries[0] || null,
@@ -1573,85 +1605,229 @@ export default function AdminAppointmentsPage() {
           ==================================================================== */}
       {subTab === 'BOOKINGS' && (
         <div className="vcms-card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              padding: '14px 16px',
+              borderBottom: '1px solid #e2e8f0',
+              background: '#f8fafc',
+            }}
+          >
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', flex: 1 }}>
+              <input
+                className="vcms-input"
+                style={{ minWidth: 280, flex: '1 1 280px', maxWidth: 460 }}
+                placeholder="Search booking code, applicant name, passport, dossier or group code..."
+                value={bookingSearch}
+                onChange={(e) => setBookingSearch(e.target.value)}
+              />
+              <select
+                className="vcms-select"
+                value={bookingStatusFilter}
+                onChange={(e) => setBookingStatusFilter(e.target.value)}
+              >
+                <option value="ALL">All Booking Statuses</option>
+                <option value="PENDING">Pending</option>
+                <option value="PENDING_PAYMENT">Pending Payment</option>
+                <option value="CONFIRMED">Confirmed</option>
+                <option value="COMPLETED">Completed</option>
+                <option value="RESCHEDULED">Rescheduled</option>
+                <option value="NO_SHOW">No-show</option>
+                <option value="CANCELLED">Cancelled</option>
+              </select>
+              {(bookingSearch || bookingStatusFilter !== 'ALL') && (
+                <button
+                  type="button"
+                  className="vcms-btn sm secondary"
+                  onClick={() => {
+                    setBookingSearch('');
+                    setBookingStatusFilter('ALL');
+                  }}
+                >
+                  Clear Filters
+                </button>
+              )}
+            </div>
+            <span className="vcms-badge info">{bookings.length} Bookings</span>
+          </div>
           <table className="vcms-table">
             <thead>
               <tr>
                 <th>Booking ID</th>
-                <th>Customer</th>
-                <th>Country & Provider</th>
-                <th>Date & Time</th>
+                <th>Customer &amp; Group Applicants</th>
+                <th>Country &amp; Provider</th>
+                <th>Date &amp; Time</th>
                 <th>Group Size</th>
                 <th>Status</th>
-                <th>Actions (Status & Reschedule)</th>
+                <th>Actions (Status &amp; Reschedule)</th>
               </tr>
             </thead>
             <tbody>
-              {bookings.map((b) => (
-                <tr key={b.id}>
-                  <td>
-                    <span className="vcms-badge code">{b.bookingCode || 'AP---'}</span>
-                  </td>
-                  <td>
-                    <strong>{b.user?.fullName || 'Applicant'}</strong>
-                    <div style={{ fontSize: '0.77rem', color: '#64748b' }}>
-                      {b.user?.email} · {b.dossier?.dossierNumber || b.groupBatch?.code || ''}
-                    </div>
-                  </td>
-                  <td>
-                    <strong>
-                      {b.timeSlot?.country?.nameEn || b.dossier?.country?.nameEn || 'Destination'}
-                    </strong>
-                    <div style={{ fontSize: '0.77rem', color: '#64748b' }}>
-                      {b.timeSlot?.provider?.displayName || b.location}
-                    </div>
-                  </td>
-                  <td>
-                    <strong>
-                      {b.timeSlot?.slotDate ||
-                        (b.timeSlot?.date ? new Date(b.timeSlot.date).toISOString().slice(0, 10) : '—')}{' '}
-                      · {b.timeSlot?.startTime}
-                    </strong>
-                    <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
-                      Timezone: {b.timeSlot?.timezone || 'Asia/Baku'}
-                    </div>
-                  </td>
-                  <td>{b.groupSize || 1} Pax</td>
-                  <td>
-                    <span className={`vcms-badge ${String(b.status).toLowerCase()}`}>{b.status}</span>
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <select
-                        className="vcms-select"
-                        style={{ padding: '4px 8px', fontSize: '0.78rem' }}
-                        value={b.status}
-                        onChange={async (e) => {
-                          await vcmsApi.updateBookingStatus(b.id, { status: e.target.value });
-                          await loadCalendarAndSchedules();
-                          notify(`Booking ${b.bookingCode} status updated to ${e.target.value}`);
-                        }}
-                      >
-                        <option value="PENDING">Pending</option>
-                        <option value="CONFIRMED">Confirmed</option>
-                        <option value="COMPLETED">Completed</option>
-                        <option value="NO_SHOW">No-show</option>
-                        <option value="CANCELLED">Cancelled</option>
-                      </select>
+              {bookings.map((b) => {
+                const attendees: any[] = Array.isArray(b.applicants) ? b.applicants : [];
+                const isBookingExpanded = Boolean(expandedBookingIds[b.id]);
+                const shownAttendees = isBookingExpanded ? attendees : attendees.slice(0, 4);
+                const hiddenAttendeesCount = Math.max(0, attendees.length - shownAttendees.length);
+                const linkedDossierId = b.dossier?.id || attendees[0]?.dossierId || null;
 
-                      <button
-                        className="vcms-btn sm secondary"
-                        onClick={() => {
-                          setRescheduleTargetBooking(b);
-                          setRescheduleNewSlotId('');
-                          setRescheduleNotes('');
-                        }}
-                      >
-                        Reschedule & Notify
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                return (
+                  <tr key={b.id}>
+                    <td>
+                      <span className="vcms-badge code">{b.bookingCode || 'AP---'}</span>
+                    </td>
+                    <td>
+                      <strong>
+                        {b.groupBatch?.name || b.user?.companyName || b.user?.fullName || 'Applicant'}
+                      </strong>
+                      <div style={{ fontSize: '0.77rem', color: '#64748b' }}>
+                        {b.user?.fullName ? `${b.user.fullName} · ` : ''}
+                        {b.user?.email}
+                        {b.dossier?.dossierNumber || b.groupBatch?.code
+                          ? ` · ${b.dossier?.dossierNumber || b.groupBatch?.code}`
+                          : ''}
+                      </div>
+
+                      {attendees.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 6, maxWidth: 380 }}>
+                          {shownAttendees.map((app: any, idx: number) => {
+                            const appName =
+                              `${app.firstName || ''} ${app.lastName || ''}`.trim() || `Applicant #${idx + 1}`;
+                            const targetDossier = app.dossierId || linkedDossierId;
+                            return (
+                              <button
+                                key={app.id}
+                                type="button"
+                                onClick={() =>
+                                  targetDossier && navigate(`/admin/dossiers/${targetDossier}?applicantId=${app.id}`)
+                                }
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  padding: '2px 7px',
+                                  borderRadius: 6,
+                                  border: '1px solid #cbd5e1',
+                                  background: '#f8fafc',
+                                  color: '#0f172a',
+                                  fontSize: '0.73rem',
+                                  fontWeight: 600,
+                                  cursor: targetDossier ? 'pointer' : 'default',
+                                }}
+                                title={app.passportNumber ? `${appName} (${app.passportNumber})` : appName}
+                              >
+                                <span style={{ color: '#2563eb', fontWeight: 700 }}>#{idx + 1}</span>
+                                <span>{appName}</span>
+                                {app.passportNumber && (
+                                  <span style={{ fontFamily: 'monospace', fontSize: '0.69rem', color: '#64748b' }}>
+                                    ({app.passportNumber})
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                          {hiddenAttendeesCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedBookingIds((prev) => ({ ...prev, [b.id]: true }))
+                              }
+                              style={{
+                                padding: '2px 8px',
+                                borderRadius: 6,
+                                border: '1px solid #bfdbfe',
+                                background: '#eff6ff',
+                                color: '#1d4ed8',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              +{hiddenAttendeesCount} more
+                            </button>
+                          )}
+                          {isBookingExpanded && attendees.length > 4 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedBookingIds((prev) => ({ ...prev, [b.id]: false }))
+                              }
+                              style={{
+                                padding: '2px 8px',
+                                borderRadius: 6,
+                                border: '1px solid #bfdbfe',
+                                background: '#eff6ff',
+                                color: '#1d4ed8',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Show less
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <strong>
+                        {b.timeSlot?.country?.nameEn || b.dossier?.country?.nameEn || 'Destination'}
+                      </strong>
+                      <div style={{ fontSize: '0.77rem', color: '#64748b' }}>
+                        {b.timeSlot?.provider?.displayName || b.location}
+                      </div>
+                    </td>
+                    <td>
+                      <strong>
+                        {b.timeSlot?.slotDate ||
+                          (b.timeSlot?.date ? new Date(b.timeSlot.date).toISOString().slice(0, 10) : '-')}{' '}
+                        · {b.timeSlot?.startTime}
+                      </strong>
+                      <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                        Timezone: {b.timeSlot?.timezone || 'Asia/Baku'}
+                      </div>
+                    </td>
+                    <td>{Math.max(b.groupSize || 1, attendees.length || 1)} Pax</td>
+                    <td>
+                      <span className={`vcms-badge ${String(b.status).toLowerCase()}`}>{b.status}</span>
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <select
+                          className="vcms-select"
+                          style={{ padding: '4px 8px', fontSize: '0.78rem' }}
+                          value={b.status}
+                          onChange={async (e) => {
+                            await vcmsApi.updateBookingStatus(b.id, { status: e.target.value });
+                            await loadCalendarAndSchedules();
+                            notify(`Booking ${b.bookingCode} status updated to ${e.target.value}`);
+                          }}
+                        >
+                          <option value="PENDING">Pending</option>
+                          <option value="CONFIRMED">Confirmed</option>
+                          <option value="COMPLETED">Completed</option>
+                          <option value="NO_SHOW">No-show</option>
+                          <option value="CANCELLED">Cancelled</option>
+                        </select>
+
+                        <button
+                          className="vcms-btn sm secondary"
+                          onClick={() => {
+                            setRescheduleTargetBooking(b);
+                            setRescheduleNewSlotId('');
+                            setRescheduleNotes('');
+                          }}
+                        >
+                          Reschedule &amp; Notify
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

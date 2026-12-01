@@ -3,6 +3,7 @@ const path = require('path');
 const { PDFDocument, rgb, StandardFonts } = require('pdf-lib');
 const prisma = require('../../../config/db');
 const env = require('../../../config/env');
+const { APPLICANT_ORDER_BY, sortDossierApplicants } = require('../../../utils/applicantOrder.util');
 
 const uploadDir = path.resolve(env.UPLOAD_DIR);
 if (!fs.existsSync(uploadDir)) {
@@ -61,7 +62,7 @@ async function generateDossierSummaryPdf(dossierId) {
       user: true,
       country: true,
       visaCategory: true,
-      applicants: { orderBy: { id: 'asc' } },
+      applicants: { orderBy: APPLICANT_ORDER_BY },
       documents: { orderBy: { id: 'asc' } },
       appointments: {
         include: { timeSlot: true },
@@ -96,9 +97,7 @@ async function generateDossierSummaryPdf(dossierId) {
     ? new Date(dossier.createdAt).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
     : 'Sep 21, 2026';
 
-  const sortedApplicants = [...(dossier.applicants || [])].sort((a, b) =>
-    a.familyRole === 'PRIMARY' ? -1 : b.familyRole === 'PRIMARY' ? 1 : 0
-  );
+  const sortedApplicants = sortDossierApplicants(dossier.applicants || [], dossier.user);
   const primaryApplicant = sortedApplicants[0];
   const primaryName = sanitizeTextForPdf(dossier.user?.fullName || (primaryApplicant ? `${primaryApplicant.firstName} ${primaryApplicant.lastName}` : 'Client'));
   const emailStr = sanitizeTextForPdf(dossier.user?.email || '-');

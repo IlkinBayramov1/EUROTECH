@@ -2,9 +2,15 @@ const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 const prisma = require('../config/db');
 const { getText } = require('../i18n');
+const { resolveEffectiveAdminPermissions } = require('../utils/adminPermissions.util');
 
 module.exports = async function authMiddleware(req, res, next) {
   try {
+    // Avoid redundant DB lookups when multiple routers mount authMiddleware on the same request path
+    if (req.user && req.user.id && req.user.accountStatus === 'ACTIVE') {
+      return next();
+    }
+
     let token = null;
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -36,6 +42,7 @@ module.exports = async function authMiddleware(req, res, next) {
         preferredLanguage: true,
         accountStatus: true,
         isVerified: true,
+        adminPermissionsJson: true,
       },
     });
 
@@ -55,7 +62,10 @@ module.exports = async function authMiddleware(req, res, next) {
       });
     }
 
-    req.user = user;
+    req.user = {
+      ...user,
+      adminPermissions: resolveEffectiveAdminPermissions(user.role, user.adminPermissionsJson),
+    };
     next();
   } catch (error) {
     return res.status(401).json({

@@ -21,7 +21,7 @@ async function getAvailableSlots(req, res, next) {
 
 async function bookAppointment(req, res, next) {
   try {
-    const { dossierId, groupBatchId, timeSlotId, location, notes } = req.body;
+    const { dossierId, groupBatchId, timeSlotId, location, notes, groupSize } = req.body;
     const appointment = await appointmentService.bookAppointment({
       userId: req.user.id,
       dossierId,
@@ -29,6 +29,7 @@ async function bookAppointment(req, res, next) {
       timeSlotId,
       location,
       notes,
+      groupSize,
     });
     return ApiResponse.success(res, { appointment }, 'Appointment booked successfully', 201);
   } catch (error) {

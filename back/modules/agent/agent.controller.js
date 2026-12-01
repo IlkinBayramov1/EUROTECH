@@ -217,7 +217,7 @@ async function submitCustomerSelfFill(req, res, next) {
 async function uploadCustomerDoc(req, res, next) {
   try {
     const { groupId, applicantId } = req.params;
-    const { requiredDocumentType, purposeDocumentConfigId, globalDocumentCode } = req.body;
+    const { requiredDocumentType, purposeDocumentConfigId, globalDocumentCode, additionalDocumentRequestId } = req.body;
     if (!req.file) {
       return ApiResponse.error(res, 'No file uploaded', 400);
     }
@@ -228,6 +228,7 @@ async function uploadCustomerDoc(req, res, next) {
       requiredDocumentType: requiredDocumentType || globalDocumentCode || 'DOCUMENT',
       purposeDocumentConfigId: purposeDocumentConfigId || null,
       globalDocumentCode: globalDocumentCode || null,
+      additionalDocumentRequestId: additionalDocumentRequestId || null,
       file: req.file,
     });
     return ApiResponse.success(res, { document: doc }, 'Document uploaded successfully', 201);
@@ -256,7 +257,21 @@ async function setGroupAppointment(req, res, next) {
   }
 }
 
+async function getAgentAnalytics(req, res, next) {
+  try {
+    const { range = '30D', groupStatus = 'ALL' } = req.query || {};
+    const analytics = await agentService.getAgentExecutiveAnalytics(req.user.id, {
+      range,
+      groupStatus,
+    });
+    return ApiResponse.success(res, { analytics }, 'Tour operator executive analytics retrieved successfully');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
 module.exports = {
+  getAgentAnalytics,
   createGroup,
   getAgentGroups,
   getAgentAppointments,

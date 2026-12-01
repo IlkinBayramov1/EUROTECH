@@ -1,5 +1,5 @@
 const prisma = require('../../../config/db');
-const { syncGroupFinancialsInTx } = require('./agentGroup.service');
+const { syncGroupFinancialsInTx, resolveGroupCountryAndVcmsInTx } = require('./agentGroup.service');
 const vcmsService = require('../../vcms/services/vcms.service');
 
 async function addApplicantToGroup(groupId, userId, applicantData) {
@@ -16,18 +16,17 @@ async function addApplicantToGroup(groupId, userId, applicantData) {
 
   let dossier = group.dossiers[0];
   if (!dossier) {
-    let country = await prisma.country.findFirst();
-    if (!country) {
-      country = await prisma.country.create({
-        data: { code: 'HU', nameAz: 'Macaristan', nameEn: 'Hungary', nameRu: 'Vengriya' },
-      });
-    }
-    let category = await prisma.visaCategory.findFirst({ where: { countryId: country.id } });
-    if (!category) {
-      category = await prisma.visaCategory.create({
-        data: { countryId: country.id, code: 'SCHENGEN_TOURIST', nameAz: 'Sengen Turist', nameEn: 'Schengen Tourist', nameRu: 'Sengen Turist' },
-      });
-    }
+    const {
+      country,
+      category,
+      resolvedVisaType,
+      resolvedVisaPurpose,
+      configurationVersionId,
+    } = await resolveGroupCountryAndVcmsInTx(prisma, {
+      destination: group.destination,
+      duration: group.duration,
+      projectReason: group.projectReason,
+    });
 
     dossier = await prisma.dossier.create({
       data: {
@@ -37,16 +36,22 @@ async function addApplicantToGroup(groupId, userId, applicantData) {
         groupBatchId: group.id,
         countryId: country.id,
         visaCategoryId: category.id,
+        visaTypeId: resolvedVisaType?.id || null,
+        visaPurposeId: resolvedVisaPurpose?.id || null,
+        configurationVersionId: configurationVersionId || null,
       },
     });
   }
 
+  const existingCount = await prisma.applicant.count({ where: { dossierId: dossier.id } });
   const applicant = await prisma.applicant.create({
     data: {
       dossierId: dossier.id,
       firstName: applicantData.firstName || applicantData.name?.split(' ')[0] || 'Applicant',
       lastName: applicantData.lastName || applicantData.name?.split(' ').slice(1).join(' ') || '',
       passportNumber: applicantData.passportNumber || applicantData.passport || 'P0000000',
+      familyRole: existingCount === 0 ? 'PRIMARY' : 'OTHER',
+      displayOrder: existingCount,
       formDataJson: applicantData.formData || null,
     },
   });
@@ -148,6 +153,9 @@ async function getCustomerSelfFillData(groupId, applicantId) {
       },
       dossiers: {
         include: {
+          country: true,
+          visaType: true,
+          visaPurpose: true,
           applicants: {
             where: { id: applicantId },
             include: { documents: true },
@@ -163,7 +171,8 @@ async function getCustomerSelfFillData(groupId, applicantId) {
     throw error;
   }
 
-  const applicant = group.dossiers?.[0]?.applicants?.[0];
+  const matchedDossier = group.dossiers?.find((d) => d.applicants && d.applicants.length > 0) || group.dossiers?.[0];
+  const applicant = matchedDossier?.applicants?.[0];
   if (!applicant) {
     const error = new Error('Traveler record not found in this group');
     error.statusCode = 404;
@@ -180,12 +189,24 @@ async function getCustomerSelfFillData(groupId, applicantId) {
     console.warn('Could not load VCMS schema for traveler self-fill:', err.message);
   }
 
+  const resolvedCountryName =
+    matchedDossier?.country?.nameEn ||
+    vcms?.schema?.purpose?.country?.nameEn ||
+    group.destination;
+
   return {
     group: {
       id: group.id,
+      dossierId: applicant.dossierId,
       name: group.name,
       code: group.code,
-      destination: group.destination,
+      destination: resolvedCountryName || group.destination,
+      countryId: matchedDossier?.countryId || vcms?.schema?.purpose?.country?.id || null,
+      countryCode: matchedDossier?.country?.code || vcms?.schema?.purpose?.country?.code || null,
+      countryName: resolvedCountryName,
+      visaTypeName: matchedDossier?.visaType?.nameEn || vcms?.visaType?.nameEn || vcms?.schema?.purpose?.visaType?.nameEn || null,
+      visaPurposeName: matchedDossier?.visaPurpose?.nameEn || vcms?.visaPurpose?.nameEn || vcms?.schema?.purpose?.nameEn || null,
+      projectReason: group.projectReason || 'Tourism',
       travelDate: group.travelDate,
       duration: group.duration,
       agencyName: group.user?.companyName || group.user?.fullName || 'EuroTech Travel Partner',
@@ -208,7 +229,7 @@ async function getCustomerSelfFillData(groupId, applicantId) {
   };
 }
 
-async function submitCustomerSelfFill(groupId, applicantId, payload) {
+async function submitCustomerSelfFill(groupId, applicantId, payload = {}) {
   const applicant = await prisma.applicant.findFirst({
     where: { id: applicantId, dossier: { groupBatchId: groupId } },
     include: { dossier: true },
@@ -220,6 +241,7 @@ async function submitCustomerSelfFill(groupId, applicantId, payload) {
     throw error;
   }
 
+  // 1. Persist VCMS answers FIRST so core Applicant columns & formDataJson PDF sync run cleanly
   if (Array.isArray(payload.vcmsAnswers) && payload.vcmsAnswers.length > 0) {
     await vcmsService.saveApplicantQuestionAnswers({
       dossierId: applicant.dossierId,
@@ -228,25 +250,63 @@ async function submitCustomerSelfFill(groupId, applicantId, payload) {
     });
   }
 
-  const updateData = {};
-  if (payload.firstName) updateData.firstName = payload.firstName;
-  if (payload.lastName) updateData.lastName = payload.lastName;
-  if (payload.passportNumber) updateData.passportNumber = payload.passportNumber;
-  if (payload.birthDate || payload.dob) updateData.birthDate = new Date(payload.birthDate || payload.dob);
-  if (payload.nationality) updateData.nationality = payload.nationality;
-  if (payload.gender) updateData.gender = payload.gender;
+  // 2. Re-read fresh applicant record AFTER VCMS save so synced core fields & formDataJson are NEVER overwritten
+  const freshApplicant = await prisma.applicant.findUnique({
+    where: { id: applicantId },
+  });
 
-  const currentJson = applicant.formDataJson || {};
+  const updateData = {};
+  if (payload.firstName && String(payload.firstName).trim()) {
+    updateData.firstName = String(payload.firstName).trim();
+  }
+  if (payload.lastName && String(payload.lastName).trim()) {
+    updateData.lastName = String(payload.lastName).trim();
+  }
+  if (payload.passportNumber && String(payload.passportNumber).trim()) {
+    updateData.passportNumber = String(payload.passportNumber).trim().toUpperCase();
+  }
+  if (payload.birthDate || payload.dob) {
+    const parsedDob = new Date(payload.birthDate || payload.dob);
+    if (!isNaN(parsedDob.getTime())) {
+      updateData.birthDate = parsedDob;
+    }
+  }
+  if (payload.nationality && String(payload.nationality).trim()) {
+    updateData.nationality = String(payload.nationality).trim();
+  }
+  if (payload.gender && String(payload.gender).trim()) {
+    updateData.gender = String(payload.gender).trim();
+  }
+
+  const currentJson =
+    freshApplicant?.formDataJson && typeof freshApplicant.formDataJson === 'object'
+      ? freshApplicant.formDataJson
+      : {};
+  const extraFormData =
+    payload.formDataJson && typeof payload.formDataJson === 'object'
+      ? payload.formDataJson
+      : payload.formData && typeof payload.formData === 'object'
+        ? payload.formData
+        : {};
+
+  // Only merge non-empty legacy keys so VCMS-synced values are preserved intact
+  const cleanedExtra = {};
+  for (const [k, v] of Object.entries(extraFormData)) {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      cleanedExtra[k] = v;
+    }
+  }
+
   const mergedJson = {
     ...currentJson,
-    ...(payload.formDataJson || payload.formData || {}),
-    stayDuration: payload.stayDuration || currentJson.stayDuration,
-    accommodation: payload.accommodation || currentJson.accommodation,
-    contactEmail: payload.contactEmail || currentJson.contactEmail,
-    contactPhone: payload.contactPhone || currentJson.contactPhone,
-    dob: payload.birthDate || payload.dob || currentJson.dob,
-    issueDate: payload.issueDate || currentJson.issueDate,
-    expiryDate: payload.expiryDate || currentJson.expiryDate,
+    ...cleanedExtra,
+    ...(payload.stayDuration ? { stayDuration: payload.stayDuration } : {}),
+    ...(payload.accommodation ? { accommodation: payload.accommodation } : {}),
+    ...(payload.contactEmail ? { contactEmail: payload.contactEmail } : {}),
+    ...(payload.contactPhone ? { contactPhone: payload.contactPhone } : {}),
+    ...(payload.birthDate || payload.dob ? { dob: payload.birthDate || payload.dob } : {}),
+    ...(payload.issueDate ? { issueDate: payload.issueDate } : {}),
+    ...(payload.expiryDate ? { expiryDate: payload.expiryDate } : {}),
     selfFilledAt: new Date().toISOString(),
   };
 
@@ -258,7 +318,18 @@ async function submitCustomerSelfFill(groupId, applicantId, payload) {
     include: { documents: true },
   });
 
-  return updated;
+  let refreshedVcms = null;
+  try {
+    refreshedVcms = await vcmsService.getApplicantAnswersAndSchema({
+      dossierId: applicant.dossierId,
+      applicantId: applicant.id,
+    });
+  } catch (_) {}
+
+  return {
+    ...updated,
+    vcms: refreshedVcms,
+  };
 }
 
 module.exports = {

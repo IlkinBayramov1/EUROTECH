@@ -9,6 +9,7 @@ const delegationService = require('./services/corporateDelegation.service');
 const financeService = require('./services/corporateFinance.service');
 const departmentService = require('./services/corporateDepartment.service');
 const documentService = require('./services/corporateDocument.service');
+const analyticsService = require('./services/corporateAnalytics.service');
 
 module.exports = {
   // Batch lifecycle & employees in batch
@@ -28,4 +29,7 @@ module.exports = {
 
   // Dashboard metrics & Official Guarantee Letter PDF
   ...documentService,
+
+  // Company-scoped Corporate Executive Analytics
+  ...analyticsService,
 };

@@ -10,9 +10,11 @@
 const documentStorageService = require('./services/documentStorage.service');
 const documentSignedUrlService = require('./services/documentSignedUrl.service');
 const documentExportService = require('./services/documentExport.service');
+const additionalDocumentRequestService = require('./services/additionalDocumentRequest.service');
 
 module.exports = {
   ...documentStorageService,
   ...documentSignedUrlService,
   ...documentExportService,
+  ...additionalDocumentRequestService,
 };

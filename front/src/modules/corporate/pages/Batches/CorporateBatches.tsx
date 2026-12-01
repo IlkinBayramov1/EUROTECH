@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { corporateService } from '@/shared/api/services/corporate.service';
-import { documentService, dossierService } from '@/shared/api/services';
+import { dossierService } from '@/shared/api/services';
 import { useToast } from '@/shared/context/ToastContext';
 import { getFileUrl } from '@/shared/utils/file.util';
 import SchengenQuestionnaire from '@/modules/applicant/components/SchengenQuestionnaire/SchengenQuestionnaire';
-import { DEFAULT_SCHENGEN_FORM_DATA } from '@/modules/applicant/types/applicant.types';
+import ApplicantDocumentDesk from '@/modules/applicant/components/DocumentDesk/ApplicantDocumentDesk';
+import { DEFAULT_SCHENGEN_FORM_DATA, type DossierContext, type UnifiedApplicant } from '@/modules/applicant/types/applicant.types';
 import { usePricingCatalog } from '@/shared/hooks/usePricingCatalog';
 import './CorporateBatches.css';
 
@@ -13,6 +14,8 @@ import './CorporateBatches.css';
 export interface EmployeeDoc {
     id: string;
     requiredDocumentType: string;
+    purposeDocumentConfigId?: string | null;
+    globalDocumentCode?: string | null;
     fileUrl: string;
     fileName?: string;
     originalFileName?: string;
@@ -30,9 +33,14 @@ export interface Employee {
     passport: string;
     passportNumber?: string;
     dob?: string;
+    nationality?: string;
+    gender?: string;
     expiryDate?: string;
     status: 'pending' | 'verified' | 'action_req';
     formProgress: number;
+    uploadedVcmsDocsCount?: number;
+    vcmsRequiredDocsCount?: number;
+    vcmsMandatoryDocsCount?: number;
     documents: EmployeeDoc[];
     formDataJson?: any;
 }
@@ -51,16 +59,30 @@ export interface Batch {
     totalFee?: number;
     employees: Employee[];
     dossierId?: string;
+    dossierStatus?: string;
+    country?: {
+        id: string;
+        code: string;
+        nameEn: string;
+        nameAz: string;
+    } | null;
+    visaType?: {
+        id: string;
+        code: string;
+        nameEn: string;
+        nameAz?: string;
+    } | null;
+    visaPurpose?: {
+        id: string;
+        code: string;
+        nameEn: string;
+        nameAz?: string;
+    } | null;
+    vcmsPurposeId?: string | null;
+    vcmsRequiredDocsCount?: number;
+    vcmsMandatoryDocsCount?: number;
+    vcmsTotalQuestionsCount?: number;
 }
-
-const REQUIRED_CORP_DOCS = [
-    { type: 'PASSPORT', title: 'Valid Passport Copy', desc: 'High resolution color scan of primary bio-data page.' },
-    { type: 'EMPLOYMENT_LETTER', title: 'Official Employment Letter', desc: 'Official HR letter verifying position, tenure and approved corporate travel.' },
-    { type: 'INSURANCE', title: 'Corporate Travel Insurance', desc: 'International travel insurance covering medical emergency and repatriation.' },
-    { type: 'TRAVEL_ORDER', title: 'Corporate Travel Order / Mission Order', desc: 'Internal company delegation decree signed and sealed by management.' },
-];
-
-const REQ_CORP_DOC_TYPES = new Set(REQUIRED_CORP_DOCS.map(d => d.type));
 
 export default function CorporateBatches() {
     const navigate = useNavigate();
@@ -79,11 +101,9 @@ export default function CorporateBatches() {
     
     // Manage View State-ləri
     const [manageTab, setManageTab] = useState<'form' | 'docs' | 'packages'>('form');
-    const [currentFormStep, setCurrentFormStep] = useState(1);
+    const [vcmsFormProgress, setVcmsFormProgress] = useState<number | null>(null);
+    const [vcmsRefreshKey, setVcmsRefreshKey] = useState<number>(0);
     const [isSaving, setIsSaving] = useState(false);
-    const [uploadingDocType, setUploadingDocType] = useState<string | null>(null);
-    const [targetUploadType, setTargetUploadType] = useState<string>('');
-    const fileInputRef = useRef<HTMLInputElement>(null);
     const handledUrlBatchIdRef = useRef<string | null>(null);
 
     // Add Employee to Batch Modal state
@@ -98,10 +118,19 @@ export default function CorporateBatches() {
     const [newEmpExpiry, setNewEmpExpiry] = useState('');
     const [isAddingEmp, setIsAddingEmp] = useState(false);
 
-    // Filter & Search State-ləri
-    const [searchQuery, setSearchQuery] = useState('');
-    const [destinationFilter, setDestinationFilter] = useState('ALL');
-    const [statusFilter, setStatusFilter] = useState('ALL');
+    // Filter & Search State-ləri (initialized from URL query params if routed from Dashboard/Topbar)
+    const [searchQuery, setSearchQuery] = useState(() => searchParams.get('search') || '');
+    const [destinationFilter, setDestinationFilter] = useState(() => searchParams.get('destination') || 'ALL');
+    const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') || 'ALL');
+
+    useEffect(() => {
+        const q = searchParams.get('search');
+        const dest = searchParams.get('destination');
+        const st = searchParams.get('status');
+        if (q !== null) setSearchQuery(q);
+        if (dest !== null) setDestinationFilter(dest || 'ALL');
+        if (st !== null) setStatusFilter(st || 'ALL');
+    }, [searchParams]);
 
     // Modal State-ləri
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -124,11 +153,16 @@ export default function CorporateBatches() {
                     const primaryDossier = b.dossiers?.[0] || {};
                     const primaryDossierId = primaryDossier.id || '';
                     const rawEmployees = b.employees || primaryDossier.applicants || [];
+                    const vcmsPurposeId = b.vcmsPurposeId || primaryDossier.visaPurposeId || null;
+                    const vcmsRequiredDocsCount = Number(b.vcmsRequiredDocsCount ?? 0);
+                    const vcmsMandatoryDocsCount = Number(b.vcmsMandatoryDocsCount ?? 0);
 
                     const mappedEmployees: Employee[] = rawEmployees.map((emp: any) => {
                         const docs: EmployeeDoc[] = (emp.documents || []).map((d: any) => ({
                             id: d.id,
                             requiredDocumentType: d.requiredDocumentType || d.type || 'DOCUMENT',
+                            purposeDocumentConfigId: d.purposeDocumentConfigId || null,
+                            globalDocumentCode: d.globalDocumentCode || null,
                             fileUrl: d.fileUrl,
                             fileName: d.fileName,
                             originalFileName: d.originalFileName || d.fileName,
@@ -137,13 +171,19 @@ export default function CorporateBatches() {
                             createdAt: d.createdAt,
                         }));
 
-                        const hasRejected = docs.some(d => d.status === 'REJECTED');
+                        const hasRejected = docs.some(d => d.status === 'REJECTED' || d.status === 'NEEDS_CORRECTION');
                         const verifiedCount = docs.filter(d => d.status === 'VERIFIED').length;
-                        const allVerified = docs.length >= 2 && verifiedCount === docs.length;
+                        const minRequired = vcmsPurposeId ? Math.max(1, vcmsMandatoryDocsCount || vcmsRequiredDocsCount) : 1;
+                        const allVerified = docs.length >= minRequired && verifiedCount === docs.length;
                         const empStatus: 'verified' | 'pending' | 'action_req' =
                             hasRejected ? 'action_req' : allVerified ? 'verified' : 'pending';
 
-                        const formProgress = emp.formDataJson?.formProgress || (allVerified ? 100 : docs.length > 0 ? 60 : 30);
+                        const formProgress =
+                            typeof emp.vcmsFormProgress === 'number'
+                                ? emp.vcmsFormProgress
+                                : typeof emp.formDataJson?.formProgress === 'number'
+                                  ? emp.formDataJson.formProgress
+                                  : 0;
 
                         return {
                             id: emp.id,
@@ -154,9 +194,15 @@ export default function CorporateBatches() {
                             passport: emp.passportNumber || emp.passport || 'P0000000',
                             passportNumber: emp.passportNumber || emp.passport || 'P0000000',
                             dob: emp.birthDate ? String(emp.birthDate).split('T')[0] : (emp.formDataJson?.birthDate || emp.formDataJson?.dob || ''),
+                            nationality: emp.nationality || emp.formDataJson?.nationality || '',
+                            gender: emp.gender || emp.formDataJson?.gender || '',
                             expiryDate: emp.formDataJson?.passportExpiry || emp.formDataJson?.passportExpiryDate || emp.formDataJson?.expiryDate || '',
                             status: empStatus,
                             formProgress,
+                            uploadedVcmsDocsCount:
+                                typeof emp.uploadedVcmsDocsCount === 'number' ? emp.uploadedVcmsDocsCount : docs.length,
+                            vcmsRequiredDocsCount,
+                            vcmsMandatoryDocsCount,
                             documents: docs,
                             formDataJson: emp.formDataJson || {},
                         };
@@ -166,19 +212,59 @@ export default function CorporateBatches() {
                         id: b.id,
                         code: b.code || b.id,
                         name: b.name || b.code || 'Corporate Batch',
-                        destination: b.destination || 'Europe / Schengen',
+                        destination: primaryDossier.country?.nameEn || b.destination || 'Europe / Schengen',
                         travelDate: b.travelDate ? String(b.travelDate).split('T')[0] : 'TBD',
                         duration: b.duration || 'short',
                         projectReason: b.projectReason || 'Business / Corporate',
                         createdDate: new Date(b.createdAt || Date.now()).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
                         status: (b.status ? b.status.toLowerCase() : 'draft') as 'draft' | 'processing' | 'ready',
                         packageTier: String(b.packageTier || mappedEmployees[0]?.formDataJson?.package || 'standard').toLowerCase(),
-                        totalFee: Number(primaryDossier.totalAmount || (mappedEmployees.length * 145) || 145),
+                        totalFee: Number(b.totalAmount || primaryDossier.totalAmount || (mappedEmployees.length * 145) || 145),
                         employees: mappedEmployees,
                         dossierId: primaryDossierId,
+                        dossierStatus: primaryDossier.status || 'RECEIVED',
+                        country: primaryDossier.country
+                            ? {
+                                  id: primaryDossier.country.id,
+                                  code: primaryDossier.country.code,
+                                  nameEn: primaryDossier.country.nameEn,
+                                  nameAz: primaryDossier.country.nameAz || primaryDossier.country.nameEn,
+                              }
+                            : null,
+                        visaType: primaryDossier.visaType
+                            ? {
+                                  id: primaryDossier.visaType.id,
+                                  code: primaryDossier.visaType.code,
+                                  nameEn: primaryDossier.visaType.nameEn,
+                                  nameAz: primaryDossier.visaType.nameAz,
+                              }
+                            : null,
+                        visaPurpose: primaryDossier.visaPurpose
+                            ? {
+                                  id: primaryDossier.visaPurpose.id,
+                                  code: primaryDossier.visaPurpose.code,
+                                  nameEn: primaryDossier.visaPurpose.nameEn,
+                                  nameAz: primaryDossier.visaPurpose.nameAz,
+                              }
+                            : null,
+                        vcmsPurposeId,
+                        vcmsRequiredDocsCount,
+                        vcmsMandatoryDocsCount,
+                        vcmsTotalQuestionsCount: Number(b.vcmsTotalQuestionsCount ?? 0),
                     };
                 });
                 setBatches(mapped);
+
+                // Keep currently open manage-view batch & employee synchronized with latest DB state
+                setActiveBatch((prevBatch) => {
+                    if (!prevBatch) return null;
+                    const updatedBatch = mapped.find((m) => m.id === prevBatch.id) || prevBatch;
+                    setActiveEmployee((prevEmp) => {
+                        if (!prevEmp) return null;
+                        return updatedBatch.employees.find((e) => e.id === prevEmp.id) || prevEmp;
+                    });
+                    return updatedBatch;
+                });
             } else {
                 setBatches([]);
             }
@@ -208,8 +294,8 @@ export default function CorporateBatches() {
             destination: batch.destination || savedForm.destination || 'Hungary',
             employerName: batch.name || savedForm.employerName || '',
         });
+        setVcmsFormProgress(employee.formProgress ?? null);
         setManageTab('form');
-        setCurrentFormStep(1);
         setView('manage');
     };
 
@@ -217,6 +303,7 @@ export default function CorporateBatches() {
         setView('list');
         setActiveBatch(null);
         setActiveEmployee(null);
+        setVcmsFormProgress(null);
         handledUrlBatchIdRef.current = null;
         if (urlBatchId) {
             navigate('/corporate/batches', { replace: true });
@@ -297,62 +384,14 @@ export default function CorporateBatches() {
                 dob: employeeFormData.birthDate || employeeFormData.dob,
                 expiryDate: employeeFormData.passportExpiry || employeeFormData.expiryDate,
                 formDataJson: { ...prev.formDataJson, ...employeeFormData },
-                formProgress: 100,
             } : null);
 
-            showSuccess('Employee Schengen application (37 points) saved successfully!');
+            showSuccess('Employee application details saved successfully.');
             await fetchBatches();
         } catch (err: any) {
             showError(err.message || 'Failed to save employee dossier form.');
         } finally {
             setIsSaving(false);
-        }
-    };
-
-    const triggerUpload = (docType: string) => {
-        setTargetUploadType(docType);
-        if (fileInputRef.current) {
-            fileInputRef.current.value = '';
-            fileInputRef.current.click();
-        }
-    };
-
-    const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file || !activeEmployee || !activeBatch) return;
-
-        setUploadingDocType(targetUploadType);
-        try {
-            await documentService.uploadDocument({
-                dossierId: activeEmployee.dossierId || activeBatch.dossierId || '',
-                applicantId: activeEmployee.id,
-                requiredDocumentType: targetUploadType,
-                isMandatory: true,
-                file,
-            });
-
-            showSuccess(`${targetUploadType} document successfully uploaded to database!`);
-            await fetchBatches();
-
-            // Refresh active employee documents
-            const refreshed = await corporateService.getBatches();
-            if (refreshed.data?.batches) {
-                const currBatch = refreshed.data.batches.find((b: any) => b.id === activeBatch.id);
-                const rawEmpList = currBatch?.employees || currBatch?.dossiers?.[0]?.applicants || [];
-                const foundEmp = rawEmpList.find((emp: any) => emp.id === activeEmployee.id);
-                if (foundEmp) {
-                    setActiveEmployee(prev => prev ? {
-                        ...prev,
-                        documents: foundEmp.documents || [],
-                    } : null);
-                }
-            }
-        } catch (err: any) {
-            console.error('File upload error:', err);
-            showError(err.message || 'Failed to upload document.');
-        } finally {
-            setUploadingDocType(null);
-            setTargetUploadType('');
         }
     };
 
@@ -407,7 +446,7 @@ export default function CorporateBatches() {
 
         setIsAddingEmp(true);
         try {
-            const res: any = await corporateService.addEmployeeToBatch(batchForAddEmp.id, {
+            await corporateService.addEmployeeToBatch(batchForAddEmp.id, {
                 firstName: newEmpFirstName.trim(),
                 lastName: newEmpLastName.trim(),
                 passportNumber: newEmpPassport.trim().toUpperCase(),
@@ -416,10 +455,6 @@ export default function CorporateBatches() {
                 dob: newEmpDob || undefined,
                 expiryDate: newEmpExpiry || undefined,
             });
-            const createdData = res.data?.data || res.data || {};
-            const createdApplicant = createdData.applicant;
-            const targetDossierId = createdApplicant?.dossierId || batchForAddEmp.dossierId || batchForAddEmp.id;
-            const batchId = batchForAddEmp.id;
 
             showSuccess(`Employee ${newEmpFirstName} ${newEmpLastName} added to batch successfully!`);
             setIsAddEmpModalOpen(false);
@@ -664,15 +699,6 @@ export default function CorporateBatches() {
     if (view === 'list') {
         return (
             <div className="corp-batches-content fade-in">
-                {/* Gizli Fayl Girişi */}
-                <input 
-                    type="file" 
-                    ref={fileInputRef} 
-                    style={{ display: 'none' }} 
-                    accept=".pdf,.jpg,.jpeg,.png" 
-                    onChange={handleFileSelected} 
-                />
-
                 <div className="corp-batches-header">
                     <div className="header-titles">
                         <h1 className="dash-title">Employee Batches</h1>
@@ -826,7 +852,22 @@ export default function CorporateBatches() {
                                                             <td className="cell-docs">
                                                                 <div className="emp-progress-indicator">
                                                                     <div className="emp-progress-bg"><div className={`emp-progress-fill ${emp.formProgress < 100 ? 'warning' : 'success'}`} style={{ width: `${emp.formProgress}%` }}></div></div>
-                                                                    <span>{emp.formProgress}% Complete</span>
+                                                                    <span>{emp.formProgress}% Form</span>
+                                                                    <span
+                                                                        style={{
+                                                                            fontSize: '0.74rem',
+                                                                            fontWeight: 700,
+                                                                            color: '#1D4ED8',
+                                                                            background: '#EFF6FF',
+                                                                            padding: '2px 7px',
+                                                                            borderRadius: '99px',
+                                                                            whiteSpace: 'nowrap',
+                                                                        }}
+                                                                    >
+                                                                        {batch.vcmsPurposeId
+                                                                            ? `${emp.uploadedVcmsDocsCount ?? emp.documents.length}/${batch.vcmsRequiredDocsCount ?? 0} Docs`
+                                                                            : `${emp.documents.length} Docs`}
+                                                                    </span>
                                                                 </div>
                                                             </td>
                                                             <td className="cell-actions text-right">
@@ -1082,23 +1123,51 @@ export default function CorporateBatches() {
     }
 
     // ==========================================
-    // RENDER: VIEW 2 - MANAGE EMPLOYEE DOSSIER (37 POINTS)
+    // RENDER: VIEW 2 - MANAGE EMPLOYEE DOSSIER (VCMS FORM & DOCS)
     // ==========================================
-    const uploadedDocTypes = new Set(activeEmployee?.documents.map(d => d.requiredDocumentType) || []);
-    const additionalDocs = (activeEmployee?.documents || []).filter(d => !REQ_CORP_DOC_TYPES.has(d.requiredDocumentType));
-    const uploadedMandatoryCount = REQUIRED_CORP_DOCS.filter(d => uploadedDocTypes.has(d.type)).length;
+    const manageDossierContext: DossierContext | null = activeBatch && activeEmployee
+        ? {
+              id: activeEmployee.dossierId || activeBatch.dossierId || activeBatch.id,
+              dossierNumber: activeBatch.code || activeBatch.id,
+              portalType: 'CORPORATE',
+              status: activeBatch.dossierStatus || activeBatch.status,
+              currentStep: 1,
+              countryId: activeBatch.country?.id,
+              country: activeBatch.country || {
+                  id: '',
+                  code: '',
+                  nameEn: activeBatch.destination,
+                  nameAz: activeBatch.destination,
+              },
+              visaTypeId: activeBatch.visaType?.id || null,
+              visaType: activeBatch.visaType || null,
+              visaPurposeId: activeBatch.visaPurpose?.id || activeBatch.vcmsPurposeId || null,
+              visaPurpose: activeBatch.visaPurpose || null,
+              user: { id: '', fullName: '', email: '', companyName: activeBatch.name, role: 'CORPORATE' },
+          }
+        : null;
+
+    const manageUnifiedApplicant: UnifiedApplicant | null = activeEmployee
+        ? {
+              id: activeEmployee.id,
+              dossierId: activeEmployee.dossierId || activeBatch?.dossierId || '',
+              firstName: activeEmployee.firstName || '',
+              lastName: activeEmployee.lastName || '',
+              passportNumber: activeEmployee.passportNumber || activeEmployee.passport,
+              birthDate: activeEmployee.dob,
+              nationality: activeEmployee.nationality,
+              gender: activeEmployee.gender,
+              formDataJson: activeEmployee.formDataJson || {},
+              documents: activeEmployee.documents,
+          }
+        : null;
+
+    const displayedFormPct = vcmsFormProgress !== null ? vcmsFormProgress : activeEmployee?.formProgress ?? 0;
+    const displayedUploadedDocs = activeEmployee?.uploadedVcmsDocsCount ?? activeEmployee?.documents.length ?? 0;
+    const displayedRequiredDocs = activeBatch?.vcmsPurposeId ? (activeBatch.vcmsRequiredDocsCount ?? 0) : null;
 
     return (
         <div className="corp-batches-content fade-in">
-            {/* Gizli Fayl Girişi */}
-            <input 
-                type="file" 
-                ref={fileInputRef} 
-                style={{ display: 'none' }} 
-                accept=".pdf,.jpg,.jpeg,.png" 
-                onChange={handleFileSelected} 
-            />
-
             {/* Header: Back & Info */}
             <div className="manage-view-header">
                 <button className="btn-back-link" onClick={handleBackToList}>
@@ -1110,7 +1179,7 @@ export default function CorporateBatches() {
                     <h2 className="manage-title">Employee: {activeEmployee?.fullName}</h2>
                 </div>
                 {activeBatch && activeEmployee && (
-                    <div style={{ marginLeft: 'auto' }}>
+                    <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <button 
                             type="button" 
                             className="btn-action-outline"
@@ -1120,6 +1189,15 @@ export default function CorporateBatches() {
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ width: 16, height: 16 }}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
                             Download Schengen PDF
                         </button>
+                        <button
+                            type="button"
+                            className="btn-action-outline"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', color: '#1D4ED8', borderColor: '#BFDBFE', background: '#EFF6FF' }}
+                            onClick={() => handleCopyDelegationLink(activeEmployee.id, activeEmployee.fullName, activeBatch.id)}
+                        >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ width: 15, height: 15 }}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                            Copy Employee Delegation Link
+                        </button>
                     </div>
                 )}
             </div>
@@ -1127,10 +1205,10 @@ export default function CorporateBatches() {
             {/* Premium Tabs */}
             <div className="corp-tabs-container">
                 <button className={`corp-premium-tab ${manageTab === 'form' ? 'active' : ''}`} onClick={() => setManageTab('form')}>
-                    1. Application Form (37 Points)
+                    1. Application Form ({displayedFormPct}%)
                 </button>
                 <button className={`corp-premium-tab ${manageTab === 'docs' ? 'active' : ''}`} onClick={() => setManageTab('docs')}>
-                    2. Document Repository ({activeEmployee?.documents.length || 0})
+                    2. Required Documents ({displayedRequiredDocs !== null ? `${displayedUploadedDocs}/${displayedRequiredDocs}` : displayedUploadedDocs})
                 </button>
                 <button className={`corp-premium-tab ${manageTab === 'packages' ? 'active' : ''}`} onClick={() => setManageTab('packages')}>
                     3. Payment Packages ({activeAdminPackages.find(p => p.id === (activeBatch?.packageTier || 'standard'))?.name || 'Standard'})
@@ -1208,7 +1286,7 @@ export default function CorporateBatches() {
                                             cursor: isCur ? 'default' : 'pointer',
                                         }}
                                     >
-                                        {isCur ? '✓ Active Batch Package' : `Switch Batch to ${pkg.name}`}
+                                        {isCur ? 'Active Batch Package' : `Switch Batch to ${pkg.name}`}
                                     </button>
                                 </div>
                             );
@@ -1217,218 +1295,44 @@ export default function CorporateBatches() {
                 </div>
             )}
 
-            {/* --- TAB 1: 37-POINT SCHENGEN FORM --- */}
-            {manageTab === 'form' && (
+            {/* --- TAB 1: COUNTRY-CONFIGURED VCMS APPLICATION FORM --- */}
+            {manageTab === 'form' && manageDossierContext && activeEmployee && (
                 <div className="fade-in">
                     <SchengenQuestionnaire
+                        applicantId={activeEmployee.id}
                         formData={employeeFormData}
                         onFieldChange={(field, value) => setEmployeeFormData(prev => ({ ...prev, [field]: value }))}
-                        dossier={activeBatch ? {
-                            id: activeBatch.dossierId || activeBatch.id,
-                            dossierNumber: activeBatch.code || activeBatch.id,
-                            portalType: 'CORPORATE',
-                            status: activeBatch.status,
-                            currentStep: 1,
-                            country: { id: '', code: '', nameEn: activeBatch.destination, nameAz: activeBatch.destination },
-                            user: { id: '', fullName: '', email: '', companyName: activeBatch.name, role: 'CORPORATE' }
-                        } : null}
+                        dossier={manageDossierContext}
                         onOpenMrzModal={() => {}}
                         onSaveForm={handleSaveForm}
+                        onProgressChange={(pct) => setVcmsFormProgress(pct)}
+                        onSaved={(res) => {
+                            if (typeof res?.progress?.progressPct === 'number') {
+                                setVcmsFormProgress(res.progress.progressPct);
+                            }
+                            setVcmsRefreshKey((k) => k + 1);
+                        }}
+                        onFinish={async () => {
+                            setVcmsRefreshKey((k) => k + 1);
+                            await fetchBatches();
+                        }}
                         isCorporateMode={true}
                     />
                 </div>
             )}
 
-            {/* --- TAB 2: DOCS --- */}
-            {manageTab === 'docs' && (
-                <div className="docs-main-layout fade-in">
-                    <aside className="docs-sidebar">
-                        <div className="docs-tracker-card-vertical">
-                            <div className="tracker-header">
-                                <h3>Document Checklist</h3>
-                                <span className="tracker-count">
-                                    {uploadedMandatoryCount} / {REQUIRED_CORP_DOCS.length} Required
-                                    {additionalDocs.length > 0 ? ` (+${additionalDocs.length} extra)` : ''}
-                                </span>
-                            </div>
-                            <div className="tracker-progress-bar">
-                                <div 
-                                    className="progress-fill" 
-                                    style={{ width: `${Math.min(100, Math.round((uploadedMandatoryCount / REQUIRED_CORP_DOCS.length) * 100))}%` }}
-                                ></div>
-                            </div>
-                            <div className="tracker-items-vertical">
-                                {REQUIRED_CORP_DOCS.map(doc => {
-                                    const isUploaded = uploadedDocTypes.has(doc.type);
-                                    const matched = activeEmployee?.documents.find(d => d.requiredDocumentType === doc.type);
-                                    const isRejected = matched?.status === 'REJECTED';
-                                    const isVerified = matched?.status === 'VERIFIED';
-
-                                    return (
-                                        <div key={doc.type} className={`tracker-item-vert ${isRejected ? 'rejected' : isVerified ? 'completed' : isUploaded ? 'completed' : 'pending'}`}>
-                                            <div className="tracker-icon-vert">
-                                                {isRejected ? (
-                                                    <svg viewBox="0 0 24 24" fill="none" stroke="#EF4444" strokeWidth="3"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                                                ) : isUploaded ? (
-                                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>
-                                                ) : (
-                                                    <span className="empty-circle"></span>
-                                                )}
-                                            </div>
-                                            <span className="tracker-label-vert">{doc.title}</span>
-                                        </div>
-                                    );
-                                })}
-
-                                {additionalDocs.length > 0 && (
-                                    <div style={{ marginTop: '16px', paddingTop: '12px', borderTop: '1px dashed #CBD5E1' }}>
-                                        <h4 style={{ fontSize: '0.72rem', textTransform: 'uppercase', color: '#64748B', marginBottom: '8px', fontWeight: 700 }}>
-                                            Additional Profile Documents ({additionalDocs.length})
-                                        </h4>
-                                        {additionalDocs.map((extraDoc, idx) => {
-                                            const isRejected = extraDoc.status === 'REJECTED';
-                                            const isVerified = extraDoc.status === 'VERIFIED';
-                                            const label = extraDoc.originalFileName || extraDoc.fileName || `Additional Document #${idx + 1}`;
-                                            return (
-                                                <div key={extraDoc.id || idx} className={`tracker-item-vert ${isRejected ? 'rejected' : isVerified ? 'completed' : 'completed'}`} style={{ marginBottom: '6px' }}>
-                                                    <div className="tracker-icon-vert">
-                                                        {isRejected ? (
-                                                            <svg viewBox="0 0 24 24" fill="none" stroke="#EF4444" strokeWidth="3"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                                                        ) : (
-                                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>
-                                                        )}
-                                                    </div>
-                                                    <span className="tracker-label-vert" title={label}>{label}</span>
-                                                </div>
-                                            );
-                                        })}
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-                    </aside>
-
-                    <section className="docs-list-premium">
-                        {REQUIRED_CORP_DOCS.map(reqDoc => {
-                            const existing = activeEmployee?.documents.find(d => d.requiredDocumentType === reqDoc.type);
-                            const isUploaded = !!existing;
-                            const isRejected = existing?.status === 'REJECTED';
-                            const isVerified = existing?.status === 'VERIFIED';
-                            const isUploadingThis = uploadingDocType === reqDoc.type;
-
-                            return (
-                                <div 
-                                    key={reqDoc.type} 
-                                    className={`doc-card-premium ${isRejected ? 'rejected' : isVerified ? 'verified' : isUploaded ? 'verified' : 'pending'}`}
-                                >
-                                    <div className="doc-card-icon">
-                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-                                    </div>
-                                    <div className="doc-card-info">
-                                        <div className="doc-card-header">
-                                            <h3>{reqDoc.title}</h3>
-                                            <span className={`doc-badge ${isRejected ? 'action-req' : isVerified ? 'verified' : isUploaded ? 'verified' : 'pending'}`}>
-                                                {isRejected ? 'Action Required' : isVerified ? 'Verified' : isUploaded ? 'Uploaded (Pending Review)' : 'Missing'}
-                                            </span>
-                                        </div>
-                                        <p className="doc-explanatory-text">{reqDoc.desc}</p>
-
-                                        {isRejected && existing?.operatorNotes && (
-                                            <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', padding: '10px 14px', borderRadius: '8px', color: '#991B1B', fontSize: '0.85rem', marginTop: '8px' }}>
-                                                <strong>Operator Feedback: </strong>{existing.operatorNotes}
-                                            </div>
-                                        )}
-
-                                        {isUploaded && (existing?.originalFileName || existing?.fileName) && (
-                                            <div style={{ fontSize: '0.8rem', color: '#64748B', marginTop: '6px' }}>
-                                                File: <strong>{existing.originalFileName || existing.fileName}</strong>
-                                            </div>
-                                        )}
-                                    </div>
-                                    <div className="doc-card-actions">
-                                        <button 
-                                            className="btn-upload-primary"
-                                            onClick={() => triggerUpload(reqDoc.type)}
-                                            disabled={isUploadingThis}
-                                        >
-                                            {isUploadingThis ? 'Uploading...' : isUploaded ? 'Re-upload File' : 'Upload File'}
-                                        </button>
-                                    </div>
-                                </div>
-                            );
-                        })}
-
-                        {additionalDocs.length > 0 && (
-                            <div style={{ marginTop: '24px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                        <span style={{ fontSize: '0.8rem', background: '#EFF6FF', color: '#1D4ED8', padding: '4px 10px', borderRadius: '12px', fontWeight: 700 }}>
-                                            Additional Uploaded Documents ({additionalDocs.length})
-                                        </span>
-                                        <span style={{ fontSize: '0.85rem', color: '#64748B' }}>
-                                            Uploaded from employee profile or external self-fill link
-                                        </span>
-                                    </div>
-                                    <button 
-                                        type="button"
-                                        className="btn-outline-secondary"
-                                        style={{ padding: '6px 12px', fontSize: '0.8rem', cursor: 'pointer', borderRadius: '6px' }}
-                                        onClick={() => triggerUpload('OTHER')}
-                                    >
-                                        + Upload Extra File
-                                    </button>
-                                </div>
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                                    {additionalDocs.map((extraDoc, idx) => {
-                                        const isRejected = extraDoc.status === 'REJECTED';
-                                        const isVerified = extraDoc.status === 'VERIFIED';
-                                        const fileUrl = getFileUrl(extraDoc.fileUrl);
-                                        const fileName = extraDoc.originalFileName || extraDoc.fileName || `Additional Document ${idx + 1}`;
-
-                                        return (
-                                            <div 
-                                                key={extraDoc.id || idx} 
-                                                className={`doc-card-premium ${isRejected ? 'rejected' : isVerified ? 'verified' : 'verified'}`}
-                                            >
-                                                <div className="doc-card-icon" style={{ backgroundColor: '#F1F5F9', color: '#334155' }}>
-                                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
-                                                </div>
-                                                <div className="doc-card-info">
-                                                    <div className="doc-card-header">
-                                                        <h3>{fileName}</h3>
-                                                        <span className={`doc-badge ${isRejected ? 'action-req' : isVerified ? 'verified' : 'verified'}`}>
-                                                            {isRejected ? 'Action Required' : isVerified ? 'Verified' : 'Uploaded (Additional)'}
-                                                        </span>
-                                                    </div>
-                                                    <p className="doc-explanatory-text">
-                                                        Type: <strong>{extraDoc.requiredDocumentType || 'Extra Document'}</strong> • Uploaded {extraDoc.createdAt ? new Date(extraDoc.createdAt).toLocaleDateString('en-US') : 'recently'}
-                                                    </p>
-                                                    {isRejected && extraDoc.operatorNotes && (
-                                                        <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', padding: '10px 14px', borderRadius: '8px', color: '#991B1B', fontSize: '0.85rem', marginTop: '8px' }}>
-                                                            <strong>Operator Feedback: </strong>{extraDoc.operatorNotes}
-                                                        </div>
-                                                    )}
-                                                </div>
-                                                <div className="doc-card-actions">
-                                                    {fileUrl && (
-                                                        <a 
-                                                            href={fileUrl} 
-                                                            target="_blank" 
-                                                            rel="noreferrer"
-                                                            className="btn-upload-primary"
-                                                            style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
-                                                        >
-                                                            Download / View
-                                                        </a>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        );
-                                    })}
-                                </div>
-                            </div>
-                        )}
-                    </section>
+            {/* --- TAB 2: COUNTRY-CONFIGURED VCMS REQUIRED DOCUMENTS --- */}
+            {manageTab === 'docs' && manageDossierContext && manageUnifiedApplicant && (
+                <div className="fade-in" style={{ marginTop: '16px' }}>
+                    <ApplicantDocumentDesk
+                        applicant={manageUnifiedApplicant}
+                        dossier={manageDossierContext}
+                        refreshKey={vcmsRefreshKey}
+                        onReload={async () => {
+                            setVcmsRefreshKey((k) => k + 1);
+                            await fetchBatches();
+                        }}
+                    />
                 </div>
             )}
         </div>

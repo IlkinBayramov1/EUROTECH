@@ -1,9 +1,11 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { adminService } from '@/shared/api/services/admin.service';
+import { useAuth } from '@/shared/context/AuthContext';
 import type {
   AdminDashboardAnalytics,
   AdminDossier,
+  AdminMetrics,
   DashboardRange,
   DossierStatusType,
 } from '@/shared/types/admin.types';
@@ -60,8 +62,118 @@ function escapeCsvCell(val: string | number | null | undefined): string {
   return s;
 }
 
+function buildFallbackAnalyticsFromSummary(
+  metrics: AdminMetrics,
+  range: DashboardRange,
+  portalFilter: string
+): AdminDashboardAnalytics {
+  const eurToAznRate = 1.85;
+  const totalRev = Number(metrics.totalRevenue || 0);
+  return {
+    meta: {
+      range,
+      portalType: portalFilter,
+      granularity: range === '7D' || range === '30D' ? 'DAY' : range === '90D' ? 'WEEK' : 'MONTH',
+      eurToAznRate,
+      generatedAt: new Date().toISOString(),
+      partialWarnings: ['executive_summary_fallback'],
+    },
+    summary: metrics,
+    kpis: {
+      totalApplications: Number(metrics.activeDossiers || 0),
+      totalApplicationsDeltaPct: 0,
+      activeDossiers: Number(metrics.activeDossiers || 0),
+      totalApplicantsInRange: Number(metrics.activeDossiers || 0),
+      awaitingReviewCount: Number(metrics.underReviewCount || 0),
+      underReviewCount: Number(metrics.underReviewCount || 0),
+      needsCorrectionCount: 0,
+      pendingDocumentsCount: 0,
+      approvalRatePct: 0,
+      approvedCount: Number(metrics.approvedThisMonth || 0),
+      rejectedCount: 0,
+      approvedThisMonth: Number(metrics.approvedThisMonth || 0),
+      avgTurnaroundDays: 0,
+      netRevenueEur: totalRev,
+      netRevenueAzn: Number((totalRev * eurToAznRate).toFixed(2)),
+      netRevenueDeltaPct: 0,
+      avgOrderValueEur: 0,
+      allTimeNetRevenueEur: totalRev,
+      upcomingAppointmentsCount: 0,
+      slotOccupancyPct: 0,
+      slotBookedNext14d: 0,
+      slotCapacityNext14d: 0,
+      pendingActionsTotal: 0,
+      walletFloatEur: 0,
+      promoDiscountsEur: 0,
+    },
+    triage: {
+      newSubmissionsCount: 0,
+      needsCorrectionCount: 0,
+      submittedToConsulateCount: 0,
+      pendingBankSlipsCount: 0,
+      pendingBankSlipsEur: 0,
+      pendingPayoutsCount: 0,
+      pendingPayoutsEur: 0,
+      pendingDocumentsCount: 0,
+    },
+    timeSeries: [],
+    portalBreakdown: [],
+    statusPipeline: [],
+    documentHealth: {
+      total: 0,
+      verified: 0,
+      pending: 0,
+      needsCorrection: 0,
+      rejected: 0,
+      verificationRatePct: 0,
+    },
+    topDestinations: [],
+    paymentMethods: [],
+    treasury: {
+      totalWalletFloatEur: 0,
+      totalWalletFloatAzn: 0,
+      pendingWalletBalanceEur: 0,
+      walletFloatByPortal: { INDIVIDUAL: 0, GROUP_AGENT: 0, CORPORATE: 0 },
+      pendingBankSlipsCount: 0,
+      pendingBankSlipsEur: 0,
+      pendingPayoutsCount: 0,
+      pendingPayoutsEur: 0,
+    },
+    appointments: {
+      upcomingConfirmedCount: 0,
+      occupancyPct: 0,
+      totalBookedNext14d: 0,
+      totalCapacityNext14d: 0,
+      byStatus: {
+        CONFIRMED: 0,
+        COMPLETED: 0,
+        PENDING_PAYMENT: 0,
+        RESCHEDULED: 0,
+        CANCELLED: 0,
+        NO_SHOW: 0,
+      },
+      dailyCapacity: [],
+    },
+    promoImpact: {
+      activeCodesCount: 0,
+      redemptionsCount: 0,
+      totalDiscountEur: 0,
+      avgDiscountPct: 0,
+      topCodes: [],
+    },
+    userGrowth: {
+      totalUsers: 0,
+      newUsersInRange: 0,
+      newUsersDeltaPct: 0,
+      byRole: { INDIVIDUAL: 0, AGENT_TUR_OPERATOR: 0, CORPORATE_HR: 0, STAFF: 0 },
+    },
+  };
+}
+
 export default function AdminDashboard() {
   const navigate = useNavigate();
+  const { logout } = useAuth();
+  const requestSeqRef = useRef(0);
 
   // Global Executive Filters
   const [range, setRange] = useState<DashboardRange>('30D');
@@ -75,44 +187,93 @@ export default function AdminDashboard() {
   // Data State
   const [analytics, setAnalytics] = useState<AdminDashboardAnalytics | null>(null);
   const [recentDossiers, setRecentDossiers] = useState<AdminDossier[]>([]);
+  const [expandedQueueDossierIds, setExpandedQueueDossierIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
 
   const loadDashboardData = useCallback(
     async (isManualRefresh = false) => {
+      const reqSeq = ++requestSeqRef.current;
       if (isManualRefresh) setRefreshing(true);
       else setLoading(true);
       setErrorMsg(null);
+      setSessionExpired(false);
+
+      const fetchAnalyticsWithTransientRetry = async () => {
+        try {
+          return await adminService.getAnalytics({ range, portalType: portalFilter });
+        } catch (firstErr: any) {
+          const status = Number(firstErr?.status || 0);
+          // Retry once on transient network/5xx errors (e.g. backend restart blip)
+          if (status === 0 || status >= 500) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            return await adminService.getAnalytics({ range, portalType: portalFilter });
+          }
+          throw firstErr;
+        }
+      };
 
       try {
         const [analyticsRes, dossiersRes] = await Promise.allSettled([
-          adminService.getAnalytics({ range, portalType: portalFilter }),
+          fetchAnalyticsWithTransientRetry(),
           adminService.getAllDossiers({
             limit: 8,
             portalType: portalFilter !== 'ALL' ? portalFilter : undefined,
           }),
         ]);
 
-        if (analyticsRes.status === 'fulfilled' && analyticsRes.value?.data?.analytics) {
-          setAnalytics(analyticsRes.value.data.analytics);
-        } else {
-          // Graceful fallback to legacy summary metrics if analytics endpoint is temporarily unreachable
-          const fallbackRes = await adminService.getMetrics().catch(() => null);
-          if (!fallbackRes?.data?.metrics) {
-            setErrorMsg('Unable to load live executive analytics. Please verify backend connectivity.');
-          }
-        }
+        // Discard stale responses from earlier StrictMode/filter invocations
+        if (reqSeq !== requestSeqRef.current) return;
 
         if (dossiersRes.status === 'fulfilled' && dossiersRes.value?.data?.dossiers) {
           setRecentDossiers(dossiersRes.value.data.dossiers);
         }
-      } catch (err) {
+
+        if (analyticsRes.status === 'fulfilled' && analyticsRes.value?.data?.analytics) {
+          setAnalytics(analyticsRes.value.data.analytics);
+          setErrorMsg(null);
+        } else {
+          const reason: any = analyticsRes.status === 'rejected' ? analyticsRes.reason : null;
+          const status = Number(reason?.status || 0);
+
+          if (status === 401) {
+            setSessionExpired(true);
+            setErrorMsg('Your admin session has expired. Please sign in again to load live executive analytics.');
+            return;
+          }
+
+          if (status === 403) {
+            setErrorMsg(
+              reason?.message || 'Access denied: your account does not have permission to view Executive Analytics.'
+            );
+            return;
+          }
+
+          // Graceful fallback to lightweight summary metrics so KPI cards still populate cleanly
+          const fallbackRes = await adminService.getMetrics().catch(() => null);
+          if (reqSeq !== requestSeqRef.current) return;
+
+          if (fallbackRes?.data?.metrics) {
+            setAnalytics(buildFallbackAnalyticsFromSummary(fallbackRes.data.metrics, range, portalFilter));
+            setErrorMsg(
+              `Detailed charts temporarily unavailable (${reason?.message || 'server error'}). Showing live summary KPIs.`
+            );
+          } else {
+            const detail = reason?.message ? ` (${reason.message})` : '';
+            setErrorMsg(`Unable to load live executive analytics${detail}. Please retry or verify backend status.`);
+          }
+        }
+      } catch (err: any) {
+        if (reqSeq !== requestSeqRef.current) return;
         console.warn('Failed to load admin executive dashboard:', err);
-        setErrorMsg('Unable to load dashboard analytics.');
+        setErrorMsg(`Unable to load dashboard analytics (${err?.message || 'unexpected error'}).`);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqSeq === requestSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [range, portalFilter]
@@ -415,7 +576,27 @@ export default function AdminDashboard() {
       {errorMsg && (
         <div className="dash-error-banner">
           <span>{errorMsg}</span>
-          <button onClick={() => loadDashboardData(true)}>Retry</button>
+          {sessionExpired ? (
+            <button
+              onClick={() => {
+                logout();
+                navigate('/login/admin');
+              }}
+            >
+              Sign In Again
+            </button>
+          ) : (
+            <button onClick={() => loadDashboardData(true)}>Retry</button>
+          )}
+        </div>
+      )}
+
+      {!errorMsg && analytics?.meta?.partialWarnings && analytics.meta.partialWarnings.length > 0 && (
+        <div className="dash-warning-banner">
+          <span>
+            Some secondary dashboard metrics degraded during load ({analytics.meta.partialWarnings.join(', ')}).
+          </span>
+          <button onClick={() => loadDashboardData(true)}>Refresh</button>
         </div>
       )}
 
@@ -1076,7 +1257,7 @@ export default function AdminDashboard() {
               <thead>
                 <tr>
                   <th>Dossier Code</th>
-                  <th>Primary Applicant / User</th>
+                  <th>Applicants / Group Members</th>
                   <th>Destination &amp; Category</th>
                   <th>Channel</th>
                   <th>Fee &amp; Promo</th>
@@ -1086,75 +1267,148 @@ export default function AdminDashboard() {
                 </tr>
               </thead>
               <tbody>
-                {recentDossiers.map((d) => (
-                  <tr
-                    key={d.id}
-                    className="table-row-hover"
-                    onClick={() => navigate(`/admin/dossiers/${d.id}`)}
-                  >
-                    <td>
-                      <div className="dossier-code-cell">
-                        <span className="code-text">{d.dossierNumber}</span>
-                        <span className="code-date">
-                          {new Date(d.createdAt).toLocaleDateString('en-US', {
-                            month: 'short',
-                            day: 'numeric',
-                            year: '2-digit',
-                          })}
-                        </span>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="user-cell">
-                        <strong>{d.user?.fullName || 'Applicant'}</strong>
-                        <span>{d.user?.email || '—'}</span>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="destination-cell">
-                        <span className="dest-name">
-                          {d.country?.code ? `[${d.country.code}] ` : ''}
-                          {d.country?.nameEn || d.country?.nameAz || 'Schengen'}
-                        </span>
-                        <span className="dest-category">
-                          {d.visaCategory?.nameEn || d.visaCategory?.nameAz || 'Visa'}
-                        </span>
-                      </div>
-                    </td>
-                    <td>{getPortalBadge(d.portalType)}</td>
-                    <td>
-                      <div className="fee-promo-cell">
-                        <span className="fee-cell">{formatCurrencyEur(d.totalAmount || 0, 2)}</span>
-                        {d.appliedPromoCode && (d.discountAmount || 0) > 0 && (
-                          <span className="table-promo-tag">
-                            {d.appliedPromoCode} (-{formatCurrencyEur(d.discountAmount || 0, 2)})
+                {recentDossiers.map((d) => {
+                  const apps = Array.isArray(d.applicants) ? d.applicants : [];
+                  const isGroupOrCorp = d.portalType === 'GROUP_AGENT' || d.portalType === 'CORPORATE' || Boolean(d.groupBatch);
+                  const isExpanded = Boolean(expandedQueueDossierIds[d.id]);
+                  const visibleApps = isExpanded ? apps : apps.slice(0, 4);
+                  const hiddenCount = Math.max(0, apps.length - visibleApps.length);
+
+                  return (
+                    <tr
+                      key={d.id}
+                      className="table-row-hover"
+                      onClick={() => navigate(`/admin/dossiers/${d.id}`)}
+                    >
+                      <td>
+                        <div className="dossier-code-cell">
+                          <span className="code-text">{d.dossierNumber}</span>
+                          {d.groupBatch?.code && (
+                            <span className="queue-batch-code">{d.groupBatch.code}</span>
+                          )}
+                          <span className="code-date">
+                            {new Date(d.createdAt).toLocaleDateString('en-US', {
+                              month: 'short',
+                              day: 'numeric',
+                              year: '2-digit',
+                            })}
                           </span>
-                        )}
-                      </div>
-                    </td>
-                    <td>
-                      <span className={`pay-status-pill ${getPaymentBadgeClass(d.paymentStatus)}`}>
-                        {d.paymentStatus}
-                      </span>
-                    </td>
-                    <td>
-                      <span className={`admin-badge ${getStatusBadgeClass(d.status)}`}>
-                        {d.status.replace(/_/g, ' ')}
-                      </span>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <button
-                        className="btn-examine"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          navigate(`/admin/dossiers/${d.id}`);
-                        }}
-                      >
-                        Examine &rarr;
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="user-cell">
+                          {isGroupOrCorp ? (
+                            <>
+                              <div className="queue-group-title-row">
+                                <strong>{d.groupBatch?.name || d.user?.companyName || d.user?.fullName || 'Group Application'}</strong>
+                                <span className="queue-pax-pill">
+                                  {apps.length} {apps.length === 1 ? 'Applicant' : 'Applicants'}
+                                </span>
+                              </div>
+                              <span className="queue-owner-line">
+                                {d.user?.companyName || d.user?.fullName || 'Partner'} &middot; {d.user?.email || '-'}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <strong>
+                                {apps[0]
+                                  ? `${apps[0].firstName || ''} ${apps[0].lastName || ''}`.trim() || d.user?.fullName || 'Applicant'
+                                  : d.user?.fullName || 'Applicant'}
+                              </strong>
+                              <span>{d.user?.email || '-'}</span>
+                            </>
+                          )}
+
+                          {(isGroupOrCorp || apps.length > 1) && apps.length > 0 && (
+                            <div className="queue-applicants-chips" onClick={(e) => e.stopPropagation()}>
+                              {visibleApps.map((app, idx) => {
+                                const name = `${app.firstName || ''} ${app.lastName || ''}`.trim() || `Applicant #${idx + 1}`;
+                                return (
+                                  <button
+                                    key={app.id}
+                                    type="button"
+                                    className="queue-applicant-chip"
+                                    title={`Inspect ${name}${app.passportNumber ? ` (${app.passportNumber})` : ''}`}
+                                    onClick={() => navigate(`/admin/dossiers/${d.id}?applicantId=${app.id}`)}
+                                  >
+                                    <span className="chip-index">#{idx + 1}</span>
+                                    <span>{name}</span>
+                                  </button>
+                                );
+                              })}
+                              {hiddenCount > 0 && (
+                                <button
+                                  type="button"
+                                  className="queue-applicant-chip chip-more"
+                                  onClick={() =>
+                                    setExpandedQueueDossierIds((prev) => ({ ...prev, [d.id]: true }))
+                                  }
+                                >
+                                  +{hiddenCount} more
+                                </button>
+                              )}
+                              {isExpanded && apps.length > 4 && (
+                                <button
+                                  type="button"
+                                  className="queue-applicant-chip chip-more"
+                                  onClick={() =>
+                                    setExpandedQueueDossierIds((prev) => ({ ...prev, [d.id]: false }))
+                                  }
+                                >
+                                  Show less
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="destination-cell">
+                          <span className="dest-name">
+                            {d.country?.code ? `[${d.country.code}] ` : ''}
+                            {d.country?.nameEn || d.country?.nameAz || 'Schengen'}
+                          </span>
+                          <span className="dest-category">
+                            {d.visaCategory?.nameEn || d.visaCategory?.nameAz || 'Visa'}
+                          </span>
+                        </div>
+                      </td>
+                      <td>{getPortalBadge(d.portalType)}</td>
+                      <td>
+                        <div className="fee-promo-cell">
+                          <span className="fee-cell">{formatCurrencyEur(d.totalAmount || 0, 2)}</span>
+                          {d.appliedPromoCode && (d.discountAmount || 0) > 0 && (
+                            <span className="table-promo-tag">
+                              {d.appliedPromoCode} (-{formatCurrencyEur(d.discountAmount || 0, 2)})
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`pay-status-pill ${getPaymentBadgeClass(d.paymentStatus)}`}>
+                          {d.paymentStatus}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={`admin-badge ${getStatusBadgeClass(d.status)}`}>
+                          {d.status.replace(/_/g, ' ')}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          className="btn-examine"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/admin/dossiers/${d.id}`);
+                          }}
+                        >
+                          Examine &rarr;
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

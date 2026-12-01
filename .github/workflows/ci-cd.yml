@@ -92,6 +92,20 @@ jobs:
           node scripts/test_cross_module_vcms_propagation.js
           node scripts/test_promocodes_e2e.js
           node scripts/test_admin_analytics_e2e.js
+          node scripts/test_step4_appointment_calendar_e2e.js
+          node scripts/test_client_vcms_only_questions_e2e.js
+          node scripts/test_single_provider_appointment_routing_e2e.js
+          node scripts/test_buy_services_paid_dossier_e2e.js
+          node scripts/test_package_upgrade_and_snapshot_e2e.js
+          node scripts/test_tour_operator_vcms_docs_dashboard_e2e.js
+          node scripts/test_corporate_vcms_docs_dashboard_e2e.js
+          node scripts/test_admin_dossiers_primary_applicant_order_e2e.js
+          node scripts/test_admin_dossier_detail_grouped_e2e.js
+          node scripts/test_admin_additional_document_requests_e2e.js
+          node scripts/test_admin_promo_export_e2e.js
+          node scripts/test_admin_users_roles_permissions_e2e.js
+          node scripts/test_admin_dashboard_and_group_applicants_e2e.js
+          node scripts/test_admin_unified_search_e2e.js
         env:
           DATABASE_URL: mysql://root:root@localhost:3306/eurotech_db
 

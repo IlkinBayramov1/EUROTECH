@@ -1,37 +1,63 @@
 const prisma = require('../../../config/db');
+const {
+  APPLICANT_ORDER_BY,
+  sanitizeCoApplicantRole,
+  sortDossierApplicants,
+  getPrimaryApplicant,
+} = require('../../../utils/applicantOrder.util');
 
 async function addApplicants(dossierId, applicantsData) {
   const dossier = await prisma.dossier.findUnique({
     where: { id: dossierId },
-    include: { applicants: true },
+    include: {
+      user: { select: { id: true, fullName: true, email: true, passportNumber: true } },
+      applicants: { orderBy: APPLICANT_ORDER_BY },
+    },
   });
 
   if (!dossier) {
     throw new Error('Dossier not found');
   }
 
-  const createdApplicants = await Promise.all(
-    applicantsData.map((applicant) => {
-      let parsedBirthDate = undefined;
-      if (applicant.birthDate) {
-        const d = new Date(applicant.birthDate);
-        if (!isNaN(d.getTime())) parsedBirthDate = d;
-      }
-      return prisma.applicant.create({
-        data: {
-          dossierId,
-          firstName: applicant.firstName,
-          lastName: applicant.lastName,
-          passportNumber: applicant.passportNumber,
-          birthDate: parsedBirthDate,
-          nationality: applicant.nationality || 'AZ',
-          gender: applicant.gender,
-          familyRole: applicant.familyRole || undefined,
-          formDataJson: applicant.formDataJson || {},
-        },
-      });
-    })
+  const existingApplicants = sortDossierApplicants(dossier.applicants || [], dossier.user);
+  const alreadyHasPrimary = existingApplicants.some((a) => a.familyRole === 'PRIMARY');
+  const maxExistingOrder = existingApplicants.reduce(
+    (max, a, idx) => Math.max(max, Number.isFinite(Number(a.displayOrder)) ? Number(a.displayOrder) : idx),
+    existingApplicants.length > 0 ? existingApplicants.length - 1 : -1
   );
+
+  // Create sequentially so createdAt and displayOrder stay strictly deterministic
+  const createdApplicants = [];
+  for (let idx = 0; idx < applicantsData.length; idx += 1) {
+    const applicant = applicantsData[idx];
+    let parsedBirthDate = undefined;
+    if (applicant.birthDate) {
+      const d = new Date(applicant.birthDate);
+      if (!isNaN(d.getTime())) parsedBirthDate = d;
+    }
+
+    const isFirstOverall = existingApplicants.length === 0 && idx === 0 && !alreadyHasPrimary;
+    const assignedRole = isFirstOverall
+      ? 'PRIMARY'
+      : sanitizeCoApplicantRole(applicant.familyRole, 'OTHER');
+    const assignedOrder = maxExistingOrder + 1 + idx;
+
+    const created = await prisma.applicant.create({
+      data: {
+        dossierId,
+        firstName: applicant.firstName,
+        lastName: applicant.lastName,
+        passportNumber: applicant.passportNumber,
+        birthDate: parsedBirthDate,
+        nationality: applicant.nationality || 'AZ',
+        gender: applicant.gender,
+        familyRole: assignedRole,
+        displayOrder: assignedOrder,
+        formDataJson: applicant.formDataJson || {},
+      },
+    });
+    createdApplicants.push(created);
+  }
 
   const totalPassengers = dossier.applicants.length + createdApplicants.length;
   const prevCount = Math.max(1, dossier.applicants.length);
@@ -55,19 +81,20 @@ async function updateApplicantForm(dossierId, applicantId, formData) {
   });
 
   if (!applicant) {
-    if (['primary', 'app-1', 'primary-applicant', 'undefined', 'null'].includes(String(applicantId))) {
-      applicant = await prisma.applicant.findFirst({
-        where: { dossierId, familyRole: 'PRIMARY' },
-        orderBy: { id: 'asc' },
-      });
-    }
-  }
-
-  if (!applicant) {
-    applicant = await prisma.applicant.findFirst({
-      where: { dossierId },
-      orderBy: { id: 'asc' },
+    const dossierWithApps = await prisma.dossier.findUnique({
+      where: { id: dossierId },
+      include: {
+        user: { select: { id: true, fullName: true, email: true, passportNumber: true } },
+        applicants: { orderBy: APPLICANT_ORDER_BY },
+      },
     });
+    if (dossierWithApps?.applicants?.length > 0) {
+      if (['primary', 'app-1', 'primary-applicant', 'undefined', 'null'].includes(String(applicantId))) {
+        applicant = getPrimaryApplicant(dossierWithApps.applicants, dossierWithApps.user);
+      } else {
+        applicant = getPrimaryApplicant(dossierWithApps.applicants, dossierWithApps.user);
+      }
+    }
   }
 
   if (!applicant) {
@@ -237,13 +264,23 @@ async function updateApplicantForm(dossierId, applicantId, formData) {
     data: updateData,
   });
 
-  // Sync user's fullName if updating the primary applicant
+  // Sync user's fullName/phone ONLY when updating the true PRIMARY applicant of an INDIVIDUAL dossier
   try {
     const dossier = await prisma.dossier.findUnique({
       where: { id: dossierId },
-      include: { applicants: { orderBy: { id: 'asc' } } },
+      include: {
+        user: { select: { id: true, fullName: true, email: true, passportNumber: true } },
+        applicants: { orderBy: APPLICANT_ORDER_BY },
+      },
     });
-    if (dossier && dossier.userId && dossier.applicants?.length > 0 && dossier.applicants[0].id === applicant.id) {
+    const truePrimary = dossier ? getPrimaryApplicant(dossier.applicants, dossier.user) : null;
+    if (
+      dossier &&
+      dossier.portalType === 'INDIVIDUAL' &&
+      dossier.userId &&
+      truePrimary &&
+      truePrimary.id === applicant.id
+    ) {
       const userUpdateData = {};
       if (rawFirstName || rawLastName) {
         const newFullName = `${updateData.firstName || applicant.firstName || ''} ${updateData.lastName || applicant.lastName || ''}`.trim();
@@ -269,7 +306,10 @@ async function updateApplicantForm(dossierId, applicantId, formData) {
 async function deleteApplicant(dossierId, applicantId, currentUser) {
   const dossier = await prisma.dossier.findUnique({
     where: { id: dossierId },
-    include: { applicants: { orderBy: { id: 'asc' } } },
+    include: {
+      user: { select: { id: true, fullName: true, email: true, passportNumber: true } },
+      applicants: { orderBy: APPLICANT_ORDER_BY },
+    },
   });
 
   if (!dossier) {
@@ -286,14 +326,16 @@ async function deleteApplicant(dossierId, applicantId, currentUser) {
     throw error;
   }
 
-  const applicant = dossier.applicants.find((a) => a.id === applicantId);
+  const sortedApplicants = sortDossierApplicants(dossier.applicants, dossier.user);
+  const applicant = sortedApplicants.find((a) => a.id === applicantId);
   if (!applicant) {
     const error = new Error('Applicant not found in this dossier');
     error.statusCode = 404;
     throw error;
   }
 
-  if (dossier.applicants.length > 0 && dossier.applicants[0].id === applicantId) {
+  const truePrimary = sortedApplicants[0];
+  if (truePrimary && truePrimary.id === applicantId) {
     const error = new Error('Primary Applicant cannot be deleted. You may edit their details or only remove co-applicants.');
     error.statusCode = 400;
     throw error;
@@ -321,6 +363,8 @@ async function getApplicantDetails(dossierId, applicantId, currentUser) {
     where: { id: dossierId },
     include: {
       country: true,
+      visaType: true,
+      visaPurpose: true,
       visaCategory: {
         include: {
           requiredDocTypes: true,
@@ -339,6 +383,7 @@ async function getApplicantDetails(dossierId, applicantId, currentUser) {
         },
       },
       applicants: {
+        orderBy: APPLICANT_ORDER_BY,
         include: {
           documents: {
             orderBy: { createdAt: 'desc' },
@@ -347,7 +392,18 @@ async function getApplicantDetails(dossierId, applicantId, currentUser) {
         },
       },
       appointments: {
-        include: { timeSlot: true },
+        include: {
+          timeSlot: {
+            include: {
+              provider: {
+                include: {
+                  embassy: true,
+                  visaApplicationCentre: true,
+                },
+              },
+            },
+          },
+        },
         orderBy: { createdAt: 'desc' },
       },
     },
@@ -371,7 +427,7 @@ async function getApplicantDetails(dossierId, applicantId, currentUser) {
   }
 
   if (dossier.applicants && dossier.applicants.length > 0) {
-    dossier.applicants.sort((a, b) => (a.familyRole === 'PRIMARY' ? -1 : b.familyRole === 'PRIMARY' ? 1 : 0));
+    dossier.applicants = sortDossierApplicants(dossier.applicants, dossier.user);
   }
 
   let targetApplicant = null;
@@ -412,6 +468,9 @@ async function getApplicantDetails(dossierId, applicantId, currentUser) {
     }
   }
 
+  const activeAppointment =
+    (dossier.appointments || []).find((a) => a.status !== 'CANCELLED') || null;
+
   return {
     applicant: targetApplicant,
     dossier: {
@@ -420,11 +479,17 @@ async function getApplicantDetails(dossierId, applicantId, currentUser) {
       portalType: dossier.portalType,
       status: dossier.status,
       currentStep: dossier.currentStep,
+      countryId: dossier.countryId,
       country: dossier.country,
+      visaTypeId: dossier.visaTypeId || null,
+      visaType: dossier.visaType || null,
+      visaPurposeId: dossier.visaPurposeId || null,
+      visaPurpose: dossier.visaPurpose || null,
       visaCategory: dossier.visaCategory,
       groupBatch: dossier.groupBatch,
       user: dossier.user,
-      appointment: dossier.appointments?.[0] || null,
+      appointment: activeAppointment,
+      appointments: dossier.appointments || [],
     },
     allApplicants: dossier.applicants.map(a => ({
       id: a.id,

@@ -8,10 +8,29 @@ export type UserRole =
   | 'OPERATOR' 
   | 'MANAGER';
 
+export type AdminPermissionModuleKey =
+  | 'dashboard'
+  | 'dossiers'
+  | 'destinations'
+  | 'appointments'
+  | 'financials'
+  | 'promo_codes'
+  | 'users'
+  | 'audit_logs'
+  | 'settings';
+
+export interface AdminModulePermission {
+  view: boolean;
+  manage: boolean;
+}
+
+export type AdminPermissionSet = Record<AdminPermissionModuleKey, AdminModulePermission>;
+
 export interface User {
   id: string;
   email: string;
   role: UserRole;
+  accountStatus?: string;
   fullName?: string;
   firstName?: string;
   lastName?: string;
@@ -22,6 +41,7 @@ export interface User {
   agencyName?: string;
   taxId?: string;
   address?: string;
+  adminPermissions?: AdminPermissionSet | null;
   createdAt?: string;
 }
 

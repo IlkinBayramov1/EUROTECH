@@ -71,6 +71,7 @@ export interface AdminDashboardAnalytics {
     granularity: 'DAY' | 'WEEK' | 'MONTH';
     eurToAznRate: number;
     generatedAt: string;
+    partialWarnings?: string[];
   };
   summary: AdminMetrics;
   kpis: {
@@ -191,25 +192,154 @@ export type DocumentStatusType =
   | 'NEEDS_CORRECTION'
   | 'REJECTED';
 
-export interface AdminApplicantDocument {
+export type AdditionalDocumentRequestStatusType =
+  | 'REQUESTED'
+  | 'UPLOADED'
+  | 'VERIFIED'
+  | 'NEEDS_CORRECTION'
+  | 'REJECTED'
+  | 'CANCELLED';
+
+export interface AdminAdditionalDocumentRequest {
   id: string;
   dossierId: string;
   applicantId: string;
-  requiredDocumentType: string;
-  fileUrl: string;
-  fileName: string;
-  fileSize: number;
+  requestedByUserId?: string | null;
+  documentCode: string;
+  title: string;
+  description: string;
   isMandatory: boolean;
-  status: DocumentStatusType;
-  operatorNotes?: string | null;
-  reviewedByUserId?: string | null;
-  reviewedAt?: string | null;
+  dueDate?: string | null;
+  status: AdditionalDocumentRequestStatusType;
+  uploadedDocumentId?: string | null;
+  adminNotes?: string | null;
+  notifiedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
   applicant?: {
     id: string;
     firstName: string;
     lastName: string;
     passportNumber: string;
-  };
+    familyRole?: string;
+    displayOrder?: number;
+  } | null;
+  requestedBy?: {
+    id: string;
+    fullName: string;
+    email?: string;
+    role?: string;
+  } | null;
+  uploadedDocument?: AdminApplicantDocument | null;
+}
+
+export interface AdminApplicantDocument {
+  id: string;
+  dossierId: string;
+  applicantId: string | null;
+  purposeDocumentConfigId?: string | null;
+  globalDocumentCode?: string | null;
+  requiredDocumentType: string;
+  fileUrl: string;
+  fileName: string;
+  fileSize: number;
+  isMandatory: boolean;
+  isSharedWithFamily?: boolean;
+  status: DocumentStatusType;
+  operatorNotes?: string | null;
+  reviewedByUserId?: string | null;
+  reviewedAt?: string | null;
+  createdAt?: string;
+  applicant?: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    passportNumber: string;
+    familyRole?: string;
+    displayOrder?: number;
+  } | null;
+  additionalDocumentRequest?: {
+    id: string;
+    documentCode: string;
+    title: string;
+    description: string;
+    isMandatory?: boolean;
+    dueDate?: string | null;
+    status: AdditionalDocumentRequestStatusType;
+  } | null;
+}
+
+export interface AdminApplicantQuestionAnswer {
+  id?: string;
+  purposeQuestionConfigId?: string | null;
+  questionCode: string;
+  valueText?: string | null;
+  selectedOptionCodesJson?: string[] | null;
+  structuredValueJson?: any;
+}
+
+export interface AdminApplicantVcmsProgress {
+  totalVisibleQuestions: number;
+  answeredVisibleQuestions: number;
+  requiredVisibleQuestions: number;
+  answeredRequiredQuestions: number;
+  missingRequiredQuestionCodes: string[];
+  progressPct: number;
+}
+
+export interface AdminApplicantDocumentStats {
+  total: number;
+  verified: number;
+  pending: number;
+  needsCorrection: number;
+  rejected: number;
+}
+
+export interface AdminApplicantRequiredDocument {
+  configId: string;
+  documentCode?: string | null;
+  legacyDocCode?: string | null;
+  nameEn: string;
+  nameAz?: string;
+  descriptionEn?: string | null;
+  isRequired: boolean;
+  isUploaded: boolean;
+  coveredBySharedDocument: boolean;
+  isSatisfied: boolean;
+  uploadedDocumentIds: string[];
+  sharedDocumentIds: string[];
+  latestStatus?: DocumentStatusType | null;
+}
+
+export interface AdminDossierVcmsSchema {
+  purposeId: string;
+  purpose?: {
+    id: string;
+    code?: string;
+    nameEn: string;
+    nameAz?: string;
+  } | null;
+  visaType?: {
+    id: string;
+    code?: string;
+    nameEn: string;
+    nameAz?: string;
+  } | null;
+  visaPurpose?: {
+    id: string;
+    code?: string;
+    nameEn: string;
+    nameAz?: string;
+  } | null;
+  configurationVersion?: {
+    id: string;
+    versionNumber: number;
+    publishedAt?: string | null;
+    changeSummary?: string | null;
+  } | null;
+  categories: any[];
+  questions: any[];
+  documents: any[];
 }
 
 export interface AdminApplicant {
@@ -221,8 +351,20 @@ export interface AdminApplicant {
   birthDate?: string | null;
   nationality?: string | null;
   gender?: string | null;
+  familyRole?: 'PRIMARY' | 'SPOUSE' | 'CHILD' | 'DEPENDENT' | 'OTHER' | string;
+  displayOrder?: number;
+  createdAt?: string;
   formDataJson?: Record<string, any> | null;
+  questionAnswers?: AdminApplicantQuestionAnswer[];
   documents?: AdminApplicantDocument[];
+  documentStats?: AdminApplicantDocumentStats;
+  vcmsAnswersByCode?: Record<string, { valueText?: string | null; selectedOptionCodes?: string[]; structuredValue?: any }>;
+  vcmsProgress?: AdminApplicantVcmsProgress | null;
+  requiredDocuments?: AdminApplicantRequiredDocument[];
+  additionalDocumentRequests?: AdminAdditionalDocumentRequest[];
+  _count?: {
+    documents?: number;
+  };
 }
 
 export interface AdminDossier {
@@ -253,6 +395,26 @@ export interface AdminDossier {
     nameEn: string;
     baseFee: number;
   };
+  visaType?: {
+    id: string;
+    code?: string;
+    nameEn: string;
+    nameAz?: string;
+  } | null;
+  visaPurpose?: {
+    id: string;
+    code?: string;
+    nameEn: string;
+    nameAz?: string;
+  } | null;
+  configurationVersion?: {
+    id: string;
+    versionNumber: number;
+    status?: string;
+    changeSummary?: string | null;
+    publishedAt?: string | null;
+  } | null;
+  vcmsSchema?: AdminDossierVcmsSchema | null;
   status: DossierStatusType;
   currentStep: number;
   appointmentDate?: string | null;
@@ -268,7 +430,10 @@ export interface AdminDossier {
   createdAt: string;
   updatedAt: string;
   applicants: AdminApplicant[];
+  matchedApplicantIds?: string[];
   documents?: AdminApplicantDocument[];
+  unassignedDocuments?: AdminApplicantDocument[];
+  additionalDocumentRequests?: AdminAdditionalDocumentRequest[];
   groupBatch?: {
     id: string;
     code: string;
@@ -338,4 +503,88 @@ export interface AuditLogItem {
   userAgent?: string | null;
   details?: Record<string, any> | null;
   createdAt: string;
+}
+
+export interface AdminGlobalSearchDossierItem {
+  id: string;
+  dossierNumber: string;
+  portalType: 'INDIVIDUAL' | 'GROUP_AGENT' | 'CORPORATE';
+  status: string;
+  countryCode: string;
+  countryName: string;
+  groupName: string | null;
+  groupCode: string | null;
+  ownerName: string;
+  ownerEmail: string;
+  applicantsCount: number;
+  primaryApplicantName: string;
+  matchedApplicants: Array<{
+    id: string;
+    dossierId: string;
+    fullName: string;
+    passportNumber: string;
+    familyRole: string;
+  }>;
+}
+
+export interface AdminGlobalSearchAppointmentItem {
+  id: string;
+  bookingCode: string;
+  status: string;
+  groupSize: number;
+  slotDate: string;
+  startTime: string;
+  countryName: string;
+  providerName: string;
+  ownerName: string;
+  dossierId: string | null;
+  dossierNumber: string | null;
+  matchedApplicants: Array<{
+    id: string;
+    fullName: string;
+    passportNumber: string;
+  }>;
+}
+
+export interface AdminGlobalSearchUserItem {
+  id: string;
+  fullName: string;
+  email: string;
+  username?: string | null;
+  phone?: string | null;
+  companyName?: string | null;
+  role: string;
+  accountStatus: string;
+  accountCategory: 'STAFF' | 'PORTAL_USER';
+}
+
+export interface AdminGlobalSearchPromoItem {
+  id: string;
+  code: string;
+  title: string;
+  discountType: string;
+  discountValue: number;
+  status: string;
+  applicableScope?: string;
+}
+
+export interface AdminGlobalSearchDestinationItem {
+  id: string;
+  code: string;
+  nameEn: string;
+  nameAz: string;
+  isActive: boolean;
+  isSchengen: boolean;
+}
+
+export interface AdminGlobalSearchResponse {
+  query: string;
+  totalMatches: number;
+  sections: {
+    dossiers: AdminGlobalSearchDossierItem[];
+    appointments: AdminGlobalSearchAppointmentItem[];
+    users: AdminGlobalSearchUserItem[];
+    promoCodes: AdminGlobalSearchPromoItem[];
+    destinations: AdminGlobalSearchDestinationItem[];
+  };
 }

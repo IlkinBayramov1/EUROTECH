@@ -319,6 +319,8 @@ export const vcmsApi = {
   },
   createUser: (data: any) => apiClient.post('/admin/vcms/users', data),
   updateUser: (userId: string, data: any) => apiClient.patch(`/admin/vcms/users/${userId}`, data),
+  moderateUser: (userId: string, data: { action: 'BAN' | 'UNBAN'; reason?: string }) =>
+    apiClient.patch(`/admin/vcms/users/${userId}/moderation`, data),
 
   // 8. Public / Portal Endpoints
   getPublicCountries: () => apiClient.get('/vcms/countries'),

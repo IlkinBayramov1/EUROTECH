@@ -176,6 +176,8 @@ async function submitBankPaymentSlip(req, res) {
       promoCode,
       scope,
       source,
+      pendingAddonServices,
+      pendingPackageUpgrade,
     } = req.body;
     const receipt = await paymentService.submitBankPaymentSlip({
       dossierId: dossierId || null,
@@ -195,6 +197,8 @@ async function submitBankPaymentSlip(req, res) {
       promoCode: promoCode || null,
       scope: scope || null,
       source: source || null,
+      pendingAddonServices: pendingAddonServices || null,
+      pendingPackageUpgrade: pendingPackageUpgrade || null,
     });
     return ApiResponse.success(res, { receipt }, 'Bank payment receipt submitted for review', 201);
   } catch (error) {

@@ -2,6 +2,48 @@ const prisma = require('../../../config/db');
 const { generateDossierNumber } = require('../../../utils/dossierCode.util');
 const { calculatePortalFees } = require('../../../utils/finance.util');
 const { getPricingCatalog } = require('../../service/pricingConfig.service');
+const {
+  buildPackageSnapshot,
+  reconstructLegacyPackageSnapshot,
+} = require('../../service/packageSnapshot.util');
+const {
+  APPLICANT_ORDER_BY,
+  sanitizeCoApplicantRole,
+  sortDossierApplicants,
+} = require('../../../utils/applicantOrder.util');
+const { resolveDossierVcmsBundle } = require('../../vcms/services/vcms.service');
+
+function computeApplicantDocumentStats(docs = []) {
+  let verified = 0;
+  let pending = 0;
+  let needsCorrection = 0;
+  let rejected = 0;
+
+  for (const d of docs || []) {
+    switch (d?.status) {
+      case 'VERIFIED':
+        verified += 1;
+        break;
+      case 'NEEDS_CORRECTION':
+        needsCorrection += 1;
+        break;
+      case 'REJECTED':
+        rejected += 1;
+        break;
+      default:
+        pending += 1;
+        break;
+    }
+  }
+
+  return {
+    total: (docs || []).length,
+    verified,
+    pending,
+    needsCorrection,
+    rejected,
+  };
+}
 
 async function createDossier({
   userId,
@@ -88,6 +130,13 @@ async function createDossier({
   });
 
   const dossierNumber = generateDossierNumber(country.code, 'AZ');
+  const matchedPkgObj = (catalog.packages || []).find(
+    (p) => String(p.id).toLowerCase() === String(resolvedPkg).toLowerCase()
+  );
+  const initialPackageSnapshot = buildPackageSnapshot(matchedPkgObj, catalog, {
+    isLocked: false,
+    fallbackId: resolvedPkg,
+  });
 
   const dossier = await prisma.dossier.create({
     data: {
@@ -107,6 +156,7 @@ async function createDossier({
       serviceFee: fees.serviceFeePerPaxForDossier,
       extraServicesFee: fees.extraServicesTotalForDossier,
       totalAmount: fees.grandTotalEur,
+      packageSnapshotJson: initialPackageSnapshot,
       statusHistory: {
         create: {
           fromStatus: 'RECEIVED',
@@ -146,6 +196,7 @@ async function createDossier({
         gender,
         birthDate: birthDate && !isNaN(birthDate.getTime()) ? birthDate : null,
         familyRole: 'PRIMARY',
+        displayOrder: 0,
         formDataJson: {
           firstName,
           lastName,
@@ -177,7 +228,8 @@ async function createDossier({
             nationality: coApp.nationality || 'AZ',
             gender: coApp.gender || 'MALE',
             birthDate: coDob && !isNaN(coDob.getTime()) ? coDob : null,
-            familyRole: coApp.familyRole || 'SPOUSE',
+            familyRole: sanitizeCoApplicantRole(coApp.familyRole, 'SPOUSE'),
+            displayOrder: i,
             formDataJson: {
               firstName: coApp.firstName,
               lastName: coApp.lastName,
@@ -197,7 +249,8 @@ async function createDossier({
       const pkgObj = (catalog.packages || []).find(
         (p) => String(p.id).toLowerCase() === String(resolvedPkg).toLowerCase()
       );
-      const serviceCodes = new Set(Array.isArray(pkgObj?.includedServiceIds) ? pkgObj.includedServiceIds : []);
+      const bundledCodes = new Set(Array.isArray(pkgObj?.includedServiceIds) ? pkgObj.includedServiceIds : []);
+      const serviceCodes = new Set(bundledCodes);
       if (services && typeof services === 'object') {
         if (services.lounge) serviceCodes.add('PREMIUM_LOUNGE');
         if (services.insurance) serviceCodes.add('TRAVEL_INSURANCE');
@@ -217,13 +270,16 @@ async function createDossier({
       for (const srvCode of Array.from(serviceCodes)) {
         const srvDef = (catalog.services || []).find((s) => s.id === srvCode);
         const srvPrice = Number(srvDef?.priceEur ?? 0);
+        const isBundled = bundledCodes.has(srvCode);
         await prisma.additionalService.create({
           data: {
             dossierId: dossier.id,
             serviceType: srvCode,
             price: srvPrice,
             status: 'ACTIVE',
-            metadataJson: { package: resolvedPkg },
+            metadataJson: isBundled
+              ? { package: resolvedPkg, bundledInPackage: resolvedPkg, packageName: pkgObj?.name }
+              : { package: resolvedPkg, standaloneAddon: true },
           },
         });
       }
@@ -243,12 +299,12 @@ async function createDossier({
           requiredDocTypes: true,
         },
       },
-      applicants: true,
+      applicants: { orderBy: APPLICANT_ORDER_BY },
     },
   });
 
   if (result && Array.isArray(result.applicants)) {
-    result.applicants.sort((a, b) => (a.familyRole === 'PRIMARY' ? -1 : b.familyRole === 'PRIMARY' ? 1 : 0));
+    result.applicants = sortDossierApplicants(result.applicants);
   }
 
   return result;
@@ -304,9 +360,86 @@ async function getDossierById(dossierId) {
         },
       },
       applicants: {
-        orderBy: { id: 'asc' },
+        orderBy: APPLICANT_ORDER_BY,
+        include: {
+          questionAnswers: {
+            select: {
+              id: true,
+              purposeQuestionConfigId: true,
+              questionCode: true,
+              valueText: true,
+              selectedOptionCodesJson: true,
+              structuredValueJson: true,
+            },
+          },
+        },
       },
-      documents: true,
+      documents: {
+        include: {
+          applicant: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              passportNumber: true,
+              familyRole: true,
+              displayOrder: true,
+            },
+          },
+          additionalDocumentRequest: {
+            select: {
+              id: true,
+              documentCode: true,
+              title: true,
+              description: true,
+              isMandatory: true,
+              dueDate: true,
+              status: true,
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      },
+      additionalDocumentRequests: {
+        include: {
+          applicant: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              passportNumber: true,
+              familyRole: true,
+              displayOrder: true,
+            },
+          },
+          requestedBy: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+              role: true,
+            },
+          },
+          uploadedDocument: {
+            select: {
+              id: true,
+              dossierId: true,
+              applicantId: true,
+              requiredDocumentType: true,
+              globalDocumentCode: true,
+              fileUrl: true,
+              fileName: true,
+              fileSize: true,
+              isMandatory: true,
+              status: true,
+              operatorNotes: true,
+              reviewedAt: true,
+              createdAt: true,
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      },
       appointments: {
         include: { timeSlot: true, notifications: { orderBy: { sentAt: 'desc' }, take: 5 } },
         orderBy: { createdAt: 'desc' },
@@ -328,8 +461,182 @@ async function getDossierById(dossierId) {
     throw new Error('Dossier not found');
   }
 
+  // If this dossier belongs to a Corporate or Tour Operator GroupBatch with sibling dossiers,
+  // aggregate all group applicants, documents, and additional requests so Admin always sees everyone in the group.
+  if (dossier.groupBatchId) {
+    const siblingDossiers = await prisma.dossier.findMany({
+      where: {
+        groupBatchId: dossier.groupBatchId,
+        id: { not: dossier.id },
+      },
+      include: {
+        applicants: {
+          orderBy: APPLICANT_ORDER_BY,
+          include: {
+            questionAnswers: {
+              select: {
+                id: true,
+                purposeQuestionConfigId: true,
+                questionCode: true,
+                valueText: true,
+                selectedOptionCodesJson: true,
+                structuredValueJson: true,
+              },
+            },
+          },
+        },
+        documents: {
+          include: {
+            applicant: {
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                passportNumber: true,
+                familyRole: true,
+                displayOrder: true,
+              },
+            },
+            additionalDocumentRequest: {
+              select: {
+                id: true,
+                documentCode: true,
+                title: true,
+                description: true,
+                isMandatory: true,
+                dueDate: true,
+                status: true,
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+        additionalDocumentRequests: {
+          include: {
+            applicant: {
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                passportNumber: true,
+                familyRole: true,
+                displayOrder: true,
+              },
+            },
+            requestedBy: {
+              select: {
+                id: true,
+                fullName: true,
+                email: true,
+                role: true,
+              },
+            },
+            uploadedDocument: {
+              select: {
+                id: true,
+                dossierId: true,
+                applicantId: true,
+                requiredDocumentType: true,
+                globalDocumentCode: true,
+                fileUrl: true,
+                fileName: true,
+                fileSize: true,
+                isMandatory: true,
+                status: true,
+                operatorNotes: true,
+                reviewedAt: true,
+                createdAt: true,
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    if (siblingDossiers.length > 0) {
+      const seenAppIds = new Set((dossier.applicants || []).map((a) => a.id));
+      const seenDocIds = new Set((dossier.documents || []).map((d) => d.id));
+      const seenReqIds = new Set((dossier.additionalDocumentRequests || []).map((r) => r.id));
+
+      for (const sib of siblingDossiers) {
+        for (const app of sib.applicants || []) {
+          if (app?.id && !seenAppIds.has(app.id)) {
+            seenAppIds.add(app.id);
+            dossier.applicants.push(app);
+          }
+        }
+        for (const doc of sib.documents || []) {
+          if (doc?.id && !seenDocIds.has(doc.id)) {
+            seenDocIds.add(doc.id);
+            dossier.documents.push(doc);
+          }
+        }
+        for (const reqItem of sib.additionalDocumentRequests || []) {
+          if (reqItem?.id && !seenReqIds.has(reqItem.id)) {
+            seenReqIds.add(reqItem.id);
+            dossier.additionalDocumentRequests.push(reqItem);
+          }
+        }
+      }
+    }
+  }
+
   if (dossier && Array.isArray(dossier.applicants)) {
-    dossier.applicants.sort((a, b) => (a.familyRole === 'PRIMARY' ? -1 : b.familyRole === 'PRIMARY' ? 1 : 0));
+    dossier.applicants = sortDossierApplicants(dossier.applicants, dossier.user);
+  }
+
+  // Group documents per applicant cleanly while preserving top-level dossier.documents
+  const applicantIdSet = new Set((dossier.applicants || []).map((a) => a.id));
+  const docsByApplicantId = new Map();
+  const unassignedDocuments = [];
+
+  for (const doc of dossier.documents || []) {
+    if (doc.applicantId && applicantIdSet.has(doc.applicantId)) {
+      if (!docsByApplicantId.has(doc.applicantId)) {
+        docsByApplicantId.set(doc.applicantId, []);
+      }
+      docsByApplicantId.get(doc.applicantId).push(doc);
+    } else {
+      unassignedDocuments.push(doc);
+    }
+  }
+
+  // Resolve VCMS schema ONCE and compute per-applicant answers, progress, and required docs in memory
+  let vcmsBundle = { vcmsSchema: null, applicantEnrichmentsById: {} };
+  try {
+    vcmsBundle = await resolveDossierVcmsBundle(dossier);
+  } catch (vcmsErr) {
+    console.warn('[getDossierById] Could not resolve VCMS bundle:', vcmsErr?.message || vcmsErr);
+  }
+
+  const requestsByApplicantId = new Map();
+  for (const reqItem of dossier.additionalDocumentRequests || []) {
+    if (!reqItem?.applicantId) continue;
+    if (!requestsByApplicantId.has(reqItem.applicantId)) {
+      requestsByApplicantId.set(reqItem.applicantId, []);
+    }
+    requestsByApplicantId.get(reqItem.applicantId).push(reqItem);
+  }
+
+  dossier.vcmsSchema = vcmsBundle.vcmsSchema || null;
+  dossier.unassignedDocuments = unassignedDocuments;
+
+  if (Array.isArray(dossier.applicants)) {
+    dossier.applicants = dossier.applicants.map((app) => {
+      const appDocs = docsByApplicantId.get(app.id) || [];
+      const enrichment = vcmsBundle.applicantEnrichmentsById?.[app.id] || {};
+      return {
+        ...app,
+        documents: appDocs,
+        documentStats: computeApplicantDocumentStats(appDocs),
+        vcmsAnswersByCode: enrichment.vcmsAnswersByCode || {},
+        vcmsProgress: enrichment.vcmsProgress || null,
+        requiredDocuments: enrichment.requiredDocuments || [],
+        additionalDocumentRequests: requestsByApplicantId.get(app.id) || [],
+      };
+    });
   }
 
   return dossier;
@@ -378,9 +685,45 @@ async function getUserDossiers(userId) {
         },
       },
       applicants: {
-        orderBy: { id: 'asc' },
+        orderBy: APPLICANT_ORDER_BY,
+        include: {
+          questionAnswers: {
+            select: {
+              id: true,
+              purposeQuestionConfigId: true,
+              questionCode: true,
+              valueText: true,
+              selectedOptionCodesJson: true,
+              structuredValueJson: true,
+            },
+          },
+        },
       },
-      documents: true,
+      documents: {
+        include: {
+          additionalDocumentRequest: {
+            select: {
+              id: true,
+              documentCode: true,
+              title: true,
+              description: true,
+              isMandatory: true,
+              dueDate: true,
+              status: true,
+            },
+          },
+        },
+      },
+      additionalDocumentRequests: {
+        where: { status: { not: 'CANCELLED' } },
+        include: {
+          applicant: {
+            select: { id: true, firstName: true, lastName: true, passportNumber: true, familyRole: true },
+          },
+          uploadedDocument: true,
+        },
+        orderBy: { createdAt: 'desc' },
+      },
       appointments: {
         include: { timeSlot: true, notifications: { orderBy: { sentAt: 'desc' }, take: 5 } },
         orderBy: { createdAt: 'desc' },
@@ -399,10 +742,11 @@ async function getUserDossiers(userId) {
     orderBy: { createdAt: 'desc' },
   });
 
-  // Ensure every existing dossier in DB has at least 1 primary applicant in database
+  // Ensure every existing dossier in DB has at least 1 primary applicant and a frozen snapshot if PAID
+  let cachedCatalogForSnapshot = null;
   for (const dossier of dossiers) {
     if (dossier.applicants && dossier.applicants.length > 0) {
-      dossier.applicants.sort((a, b) => (a.familyRole === 'PRIMARY' ? -1 : b.familyRole === 'PRIMARY' ? 1 : 0));
+      dossier.applicants = sortDossierApplicants(dossier.applicants, dossier.user);
     }
     if ((!dossier.applicants || dossier.applicants.length === 0) && dossier.user) {
       try {
@@ -427,6 +771,30 @@ async function getUserDossiers(userId) {
         });
         dossier.applicants = [created];
       } catch (err) {}
+    }
+
+    // Lazily freeze legacy PAID dossiers that were settled before packageSnapshotJson existed
+    if (dossier.paymentStatus === 'PAID' && (!dossier.packageSnapshotJson || !dossier.packageSnapshotJson.isLocked)) {
+      try {
+        if (!cachedCatalogForSnapshot) {
+          cachedCatalogForSnapshot = await getPricingCatalog();
+        }
+        const existingSnap =
+          dossier.packageSnapshotJson && typeof dossier.packageSnapshotJson === 'object'
+            ? dossier.packageSnapshotJson
+            : null;
+        const lockedSnap = existingSnap && existingSnap.id
+          ? { ...existingSnap, isLocked: true, lockedAt: existingSnap.lockedAt || new Date().toISOString() }
+          : reconstructLegacyPackageSnapshot(dossier, cachedCatalogForSnapshot);
+
+        await prisma.dossier.update({
+          where: { id: dossier.id },
+          data: { packageSnapshotJson: lockedSnap },
+        });
+        dossier.packageSnapshotJson = lockedSnap;
+      } catch (snapErr) {
+        console.warn('Legacy package snapshot backfill notice:', snapErr.message);
+      }
     }
   }
 

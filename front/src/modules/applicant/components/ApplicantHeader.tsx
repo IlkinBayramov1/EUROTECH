@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { downloadFileFromApi } from '@/shared/utils/download.util';
 import { useToast } from '@/shared/context/ToastContext';
+import { exportApplicantVcmsCsv } from '../utils/exportVcmsCsv';
 import type { UnifiedApplicant, DossierContext, ApplicantPermissions } from '../types/applicant.types';
 
 interface ApplicantHeaderProps {
@@ -28,19 +29,45 @@ export default function ApplicantHeader({
   const navigate = useNavigate();
   const { showSuccess, showError } = useToast();
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   const handleDownloadSchengenPdf = async () => {
     setDownloadingPdf(true);
     try {
       await downloadFileFromApi(
         `/dossiers/${dossier.id}/applicants/${applicant.id}/application-pdf?download=true`,
-        `Harmonized_Schengen_Form_${applicant.firstName}_${applicant.lastName}.pdf`
+        `Application_Form_${applicant.firstName}_${applicant.lastName}.pdf`
       );
-      showSuccess('Official Harmonized Schengen PDF Form downloaded.');
+      showSuccess('Official Application Form PDF downloaded.');
     } catch (err: any) {
-      showError(err.message || 'Failed to generate Schengen form PDF.');
+      showError(err.message || 'Failed to generate application form PDF.');
     } finally {
       setDownloadingPdf(false);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    setExportingCsv(true);
+    try {
+      await exportApplicantVcmsCsv({
+        dossierId: dossier.id,
+        dossierNumber: dossier.dossierNumber,
+        destinationName: dossier.country?.nameEn,
+        visaTypeName: dossier.visaType?.nameEn,
+        visaPurposeName: dossier.visaPurpose?.nameEn,
+        applicant: {
+          id: applicant.id,
+          firstName: applicant.firstName,
+          lastName: applicant.lastName,
+          passportNumber: applicant.passportNumber,
+          progress,
+        },
+      });
+      showSuccess('Application data sheet (CSV / Excel) exported.');
+    } catch (err: any) {
+      showError(err.message || 'Failed to export application CSV.');
+    } finally {
+      setExportingCsv(false);
     }
   };
 
@@ -90,6 +117,7 @@ export default function ApplicantHeader({
           {dossier.country && (
             <span className="country-badge-pill">
               Destination: <strong>{dossier.country.nameEn}</strong>
+              {dossier.visaPurpose?.nameEn ? ` (${dossier.visaPurpose.nameEn})` : ''}
             </span>
           )}
           {dossier.groupBatch && (
@@ -162,11 +190,21 @@ export default function ApplicantHeader({
 
             <button
               type="button"
+              className="btn-action-ghost"
+              onClick={handleExportCsv}
+              disabled={exportingCsv}
+              title="Export configured country questions and answers to CSV / Excel"
+            >
+              {exportingCsv ? 'Exporting CSV...' : 'Export CSV'}
+            </button>
+
+            <button
+              type="button"
               className="btn-action-primary-pdf"
               onClick={handleDownloadSchengenPdf}
               disabled={downloadingPdf}
             >
-              {downloadingPdf ? 'Generating PDF...' : 'Download Schengen PDF'}
+              {downloadingPdf ? 'Generating PDF...' : 'Download Application PDF'}
             </button>
 
             <button

@@ -1,19 +1,27 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import type { AuditLogItem } from '@/shared/types/admin.types';
 import { adminService } from '@/shared/api/services/admin.service';
 import './AdminAuditLogs.css';
 
 export default function AdminAuditLogs() {
+  const [searchParams] = useSearchParams();
+  const urlSearch = searchParams.get('search') || '';
+
   const [logs, setLogs] = useState<AuditLogItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(urlSearch);
   const [actionFilter, setActionFilter] = useState('ALL');
 
-  const fetchLogs = async () => {
+  useEffect(() => {
+    if (urlSearch) setSearch(urlSearch);
+  }, [urlSearch]);
+
+  const fetchLogs = useCallback(async () => {
     setLoading(true);
     try {
       const res: any = await adminService.getAuditLogs({
-        search: search || undefined,
+        search: search.trim() || undefined,
         action: actionFilter !== 'ALL' ? actionFilter : undefined,
       });
       const items = res?.logs || res?.data?.logs || [];
@@ -23,11 +31,14 @@ export default function AdminAuditLogs() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [search, actionFilter]);
 
   useEffect(() => {
-    fetchLogs();
-  }, [actionFilter]);
+    const timer = window.setTimeout(() => {
+      fetchLogs();
+    }, search ? 240 : 0);
+    return () => window.clearTimeout(timer);
+  }, [fetchLogs, search]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();

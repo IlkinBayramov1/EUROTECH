@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { storage } from '@/shared/utils/storage';
 import { dossierService } from '@/shared/api/services/dossier.service';
+import { agentService } from '@/shared/api/services/agent.service';
+import { corporateService } from '@/shared/api/services/corporate.service';
 import { serviceService } from '@/shared/api/services/service.service';
 import { useToast } from '@/shared/context/ToastContext';
 import { usePricingCatalog, type PricingPackageItem } from '@/shared/hooks/usePricingCatalog';
@@ -9,7 +11,9 @@ import { useApplicantPermissions } from '../hooks/useApplicantPermissions';
 import { useUnifiedApplicant } from '../hooks/useUnifiedApplicant';
 import ApplicantHeader from '../components/ApplicantHeader';
 import ApplicantSwitcher from '../components/ApplicantSwitcher';
-import SchengenQuestionnaire from '../components/SchengenQuestionnaire/SchengenQuestionnaire';
+import SchengenQuestionnaire, {
+  type MrzSyncPayload,
+} from '../components/SchengenQuestionnaire/SchengenQuestionnaire';
 import ApplicantDocumentDesk from '../components/DocumentDesk/ApplicantDocumentDesk';
 import ApplicantAppointmentDesk from '../components/AppointmentDesk/ApplicantAppointmentDesk';
 import QuickAddApplicantModal from '../components/Modals/QuickAddApplicantModal';
@@ -17,9 +21,11 @@ import MrzScannerModal from '../components/Modals/MrzScannerModal';
 import './UnifiedApplicantWorkspace.css';
 
 export default function UnifiedApplicantWorkspace() {
-  const { dossierId: routeDossierId, applicantId: routeApplicantId } = useParams<{
+  const { dossierId: routeDossierId, applicantId: routeApplicantId, groupId: routeGroupId, batchId: routeBatchId } = useParams<{
     dossierId?: string;
     applicantId?: string;
+    groupId?: string;
+    batchId?: string;
   }>();
 
   const navigate = useNavigate();
@@ -36,13 +42,58 @@ export default function UnifiedApplicantWorkspace() {
   const [updatingPkgId, setUpdatingPkgId] = useState<string | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isMrzModalOpen, setIsMrzModalOpen] = useState(false);
+  const [vcmsProgress, setVcmsProgress] = useState<number | null>(null);
+  const [vcmsRefreshKey, setVcmsRefreshKey] = useState<number>(0);
+  const [saveSignal, setSaveSignal] = useState(0);
+  const [mrzPayload, setMrzPayload] = useState<MrzSyncPayload | null>(null);
 
-  // If dossierId was not in route (e.g. called from /client/application), resolve from API
+  // Resolve dossierId from route params (direct dossierId, agent groupId, or fallback to user's dossiers)
   useEffect(() => {
     if (routeDossierId) {
       setActiveDossierId(routeDossierId);
+      storage.setActiveDossierId(routeDossierId);
       setActiveApplicantId(routeApplicantId || 'primary');
       setResolvingIds(false);
+      return;
+    }
+
+    if (routeGroupId) {
+      setResolvingIds(true);
+      agentService
+        .getGroupById(routeGroupId)
+        .then((res: any) => {
+          const grp = res.data?.group || res.data;
+          const matchedDossier =
+            grp?.dossiers?.find((d: any) => d.applicants?.some((a: any) => a.id === routeApplicantId)) ||
+            grp?.dossiers?.[0];
+          if (matchedDossier?.id) {
+            setActiveDossierId(matchedDossier.id);
+            storage.setActiveDossierId(matchedDossier.id);
+            setActiveApplicantId(routeApplicantId || matchedDossier.applicants?.[0]?.id || 'primary');
+          }
+        })
+        .catch((err) => console.warn('Group dossier resolve warning:', err))
+        .finally(() => setResolvingIds(false));
+      return;
+    }
+
+    if (routeBatchId) {
+      setResolvingIds(true);
+      corporateService
+        .getBatchById(routeBatchId)
+        .then((res: any) => {
+          const batch = res.data?.batch || res.data;
+          const matchedDossier =
+            batch?.dossiers?.find((d: any) => d.applicants?.some((a: any) => a.id === routeApplicantId)) ||
+            batch?.dossiers?.[0];
+          if (matchedDossier?.id) {
+            setActiveDossierId(matchedDossier.id);
+            storage.setActiveDossierId(matchedDossier.id);
+            setActiveApplicantId(routeApplicantId || matchedDossier.applicants?.[0]?.id || 'primary');
+          }
+        })
+        .catch((err) => console.warn('Corporate batch dossier resolve warning:', err))
+        .finally(() => setResolvingIds(false));
       return;
     }
 
@@ -63,7 +114,7 @@ export default function UnifiedApplicantWorkspace() {
       })
       .catch((err) => console.warn('Dossier resolve warning:', err))
       .finally(() => setResolvingIds(false));
-  }, [routeDossierId, routeApplicantId]);
+  }, [routeDossierId, routeApplicantId, routeGroupId, routeBatchId]);
 
   const {
     loading,
@@ -126,6 +177,10 @@ export default function UnifiedApplicantWorkspace() {
     }
   };
 
+  useEffect(() => {
+    setVcmsProgress(null);
+  }, [activeDossierId, activeApplicantId]);
+
   if (resolvingIds || (loading && !applicant)) {
     return (
       <div className="applicant-workspace-loading">
@@ -151,6 +206,16 @@ export default function UnifiedApplicantWorkspace() {
     );
   }
 
+  const effectiveProgress = vcmsProgress !== null ? vcmsProgress : progress;
+
+  const handleManualSaveClick = () => {
+    if (activeTab === 'questionnaire') {
+      setSaveSignal((s) => s + 1);
+    } else {
+      manualSave();
+    }
+  };
+
   return (
     <div className="unified-applicant-workspace">
       {/* Top Universal Header */}
@@ -158,11 +223,11 @@ export default function UnifiedApplicantWorkspace() {
         applicant={applicant}
         dossier={dossier}
         permissions={permissions}
-        progress={progress}
+        progress={effectiveProgress}
         saving={saving}
         lastSaved={lastSaved}
         onOpenMrzModal={() => setIsMrzModalOpen(true)}
-        onManualSave={manualSave}
+        onManualSave={handleManualSaveClick}
       />
 
       <div className="workspace-container">
@@ -185,8 +250,8 @@ export default function UnifiedApplicantWorkspace() {
             className={`ws-tab-btn ${activeTab === 'questionnaire' ? 'active' : ''}`}
             onClick={() => setActiveTab('questionnaire')}
           >
-            Harmonized Questionnaire (37 Points)
-            <span className="tab-pill-progress">{progress}%</span>
+            Application Questionnaire
+            <span className="tab-pill-progress">{effectiveProgress}%</span>
           </button>
 
           <button
@@ -219,7 +284,7 @@ export default function UnifiedApplicantWorkspace() {
           </button>
         </div>
 
-        {/* Tab 1: 37-Point Harmonized Questionnaire */}
+        {/* Tab 1: Country-Configured VCMS Application Questionnaire */}
         {activeTab === 'questionnaire' && (
           <SchengenQuestionnaire
             applicantId={applicant.id}
@@ -229,6 +294,19 @@ export default function UnifiedApplicantWorkspace() {
             onOpenMrzModal={() => setIsMrzModalOpen(true)}
             onSaveForm={manualSave}
             isCorporateMode={permissions.origin === 'corporate'}
+            mrzPayload={mrzPayload}
+            saveSignal={saveSignal}
+            onProgressChange={(pct) => setVcmsProgress(pct)}
+            onSaved={(result) => {
+              if (result?.progress && typeof result.progress.progressPct === 'number') {
+                setVcmsProgress(result.progress.progressPct);
+              }
+              setVcmsRefreshKey((k) => k + 1);
+            }}
+            onFinish={() => {
+              setVcmsRefreshKey((k) => k + 1);
+              reloadDetails();
+            }}
           />
         )}
 
@@ -238,6 +316,7 @@ export default function UnifiedApplicantWorkspace() {
             applicant={applicant}
             dossier={dossier}
             onReload={reloadDetails}
+            refreshKey={vcmsRefreshKey}
           />
         )}
 
@@ -325,7 +404,7 @@ export default function UnifiedApplicantWorkspace() {
                         cursor: isSelected ? 'default' : 'pointer',
                       }}
                     >
-                      {updatingPkgId === pkg.id ? 'Updating...' : isSelected ? '✓ Active Package' : `Select ${pkg.name}`}
+                      {updatingPkgId === pkg.id ? 'Updating...' : isSelected ? 'Active Package' : `Select ${pkg.name}`}
                     </button>
                   </div>
                 );
@@ -385,6 +464,7 @@ export default function UnifiedApplicantWorkspace() {
         onClose={() => setIsMrzModalOpen(false)}
         onApplyMrz={(extracted) => {
           updateMultipleFields(extracted);
+          setMrzPayload((prev) => ({ seq: (prev?.seq || 0) + 1, data: extracted }));
         }}
       />
     </div>

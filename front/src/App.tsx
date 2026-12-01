@@ -53,6 +53,7 @@ import VisaOfficesPage from '@/modules/admin/pages/VisaOffices/VisaOfficesPage';
 import AdminAppointmentsPage from '@/modules/admin/pages/Appointments/AdminAppointmentsPage';
 import AdminUsersPage from '@/modules/admin/pages/Users/AdminUsersPage';
 import AdminPromoCodesPage from '@/modules/admin/pages/PromoCodes/AdminPromoCodesPage';
+import { AdminPermissionGuard } from '@/modules/admin/components/AdminPermissionGuard';
 
 import PasswordActionPage from '@/modules/auth/pages/PasswordActionPage';
 import { ProtectedRoute } from '@/shared/components/ProtectedRoute';
@@ -179,8 +180,22 @@ export default function App() {
             </ProtectedRoute>
           }
         >
-          <Route index element={<AdminDashboard />} />
-          <Route path="destinations" element={<DestinationsHubLayout />}>
+          <Route
+            index
+            element={
+              <AdminPermissionGuard module="dashboard" redirectOnDeny>
+                <AdminDashboard />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="destinations"
+            element={
+              <AdminPermissionGuard module="destinations">
+                <DestinationsHubLayout />
+              </AdminPermissionGuard>
+            }
+          >
             <Route index element={<DestinationsPage />} />
             <Route path="question-pool" element={<QuestionPoolPage />} />
             <Route path="document-pool" element={<DocumentPoolPage />} />
@@ -190,15 +205,78 @@ export default function App() {
           <Route path="question-pool" element={<Navigate to="/admin/destinations/question-pool" replace />} />
           <Route path="document-pool" element={<Navigate to="/admin/destinations/document-pool" replace />} />
           <Route path="visa-offices" element={<Navigate to="/admin/destinations/visa-offices" replace />} />
-          <Route path="appointments" element={<AdminAppointmentsPage />} />
-          <Route path="users" element={<AdminUsersPage />} />
-          <Route path="dossiers" element={<AdminDossierList />} />
-          <Route path="dossiers/:id" element={<AdminDossierDetail />} />
-          <Route path="dossiers/:dossierId/applicant/:applicantId" element={<UnifiedApplicantWorkspace />} />
-          <Route path="financials" element={<AdminFinancials />} />
-          <Route path="promo-codes" element={<AdminPromoCodesPage />} />
-          <Route path="audit-logs" element={<AdminAuditLogs />} />
-          <Route path="settings" element={<AdminSettings />} />
+          <Route
+            path="appointments"
+            element={
+              <AdminPermissionGuard module="appointments">
+                <AdminAppointmentsPage />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="users"
+            element={
+              <AdminPermissionGuard module="users">
+                <AdminUsersPage />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="dossiers"
+            element={
+              <AdminPermissionGuard module="dossiers">
+                <AdminDossierList />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="dossiers/:id"
+            element={
+              <AdminPermissionGuard module="dossiers">
+                <AdminDossierDetail />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="dossiers/:dossierId/applicant/:applicantId"
+            element={
+              <AdminPermissionGuard module="dossiers">
+                <UnifiedApplicantWorkspace />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="financials"
+            element={
+              <AdminPermissionGuard module="financials">
+                <AdminFinancials />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="promo-codes"
+            element={
+              <AdminPermissionGuard module="promo_codes">
+                <AdminPromoCodesPage />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="audit-logs"
+            element={
+              <AdminPermissionGuard module="audit_logs">
+                <AdminAuditLogs />
+              </AdminPermissionGuard>
+            }
+          />
+          <Route
+            path="settings"
+            element={
+              <AdminPermissionGuard module="settings">
+                <AdminSettings />
+              </AdminPermissionGuard>
+            }
+          />
         </Route>
 
         {/* --- UNIVERSAL APPLICANT APPLICATION WORKSPACE (FALLBACK & SMART REDIRECT) --- */}

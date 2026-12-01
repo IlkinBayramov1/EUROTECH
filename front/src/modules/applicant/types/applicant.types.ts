@@ -1,6 +1,8 @@
 export interface ApplicantDoc {
   id: string;
   requiredDocumentType: string;
+  purposeDocumentConfigId?: string | null;
+  globalDocumentCode?: string | null;
   fileUrl: string;
   fileName?: string;
   originalFileName?: string;
@@ -32,6 +34,7 @@ export interface DossierContext {
   portalType: 'INDIVIDUAL' | 'GROUP_AGENT' | 'CORPORATE';
   status: string;
   currentStep: number;
+  countryId?: string;
   country?: {
     id: string;
     code: string;
@@ -39,6 +42,20 @@ export interface DossierContext {
     nameAz: string;
     flagUrl?: string;
   };
+  visaTypeId?: string | null;
+  visaType?: {
+    id: string;
+    code: string;
+    nameEn: string;
+    nameAz?: string;
+  } | null;
+  visaPurpose?: {
+    id: string;
+    code: string;
+    nameEn: string;
+    nameAz?: string;
+  } | null;
+  visaPurposeId?: string | null;
   visaCategory?: {
     id: string;
     code: string;
@@ -72,6 +89,7 @@ export interface DossierContext {
     role: string;
   };
   appointment?: any;
+  appointments?: any[];
 }
 
 export interface ApplicantSwitcherItem {

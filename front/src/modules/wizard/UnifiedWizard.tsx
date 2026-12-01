@@ -10,6 +10,7 @@ import {
   paymentService,
 } from '@/shared/api/services';
 import { corporateService } from '@/shared/api/services/corporate.service';
+import { vcmsApi } from '@/modules/admin/api/vcmsApi';
 import { storage } from '@/shared/utils/storage';
 import { usePricingCatalog, type PricingPackageItem } from '@/shared/hooks/usePricingCatalog';
 import './UnifiedWizard.css';
@@ -98,10 +99,12 @@ export default function UnifiedWizard({ portalType: propPortalType }: UnifiedWiz
         },
       ],
 
-      // Step 4
-      visaCenter: 'main',
+      // Step 4 (strictly populated from real published VCMS open slots)
+      providerId: '',
+      visaCenter: '',
       appointmentDate: '',
-      appointmentTime: '10:00 AM',
+      appointmentTime: '',
+      timeSlotId: '',
 
       // Step 5
       gdprConsent: false,
@@ -207,7 +210,7 @@ export default function UnifiedWizard({ portalType: propPortalType }: UnifiedWiz
       if (invalid) return true;
     }
     if (currentStep === 4) {
-      return !formData.appointmentDate || !formData.appointmentTime;
+      return !formData.timeSlotId || !formData.appointmentDate || !formData.appointmentTime;
     }
     if (currentStep === 5) {
       return !formData.gdprConsent || submitting;
@@ -270,6 +273,34 @@ export default function UnifiedWizard({ portalType: propPortalType }: UnifiedWiz
 
       // 2. Execute Portal-Specific Creation
       if (isIndividual) {
+        // Pre-flight verify selected open timeSlotId before creating dossier / charging wallet
+        const paxRequired = Math.max(1, formData.applicants?.length || 1);
+        if (!formData.timeSlotId) {
+          showError('Please select an open appointment date and time slot on Step 4.');
+          setCurrentStep(4);
+          return;
+        }
+        try {
+          const liveCheck = await vcmsApi.getCustomerPublishedSlots({
+            countryId: countryId || formData.countryId || undefined,
+            visaTypeId: formData.visaTypeId || undefined,
+            visaPurposeId: formData.visaPurposeId || undefined,
+            providerId: formData.providerId || undefined,
+            groupSize: paxRequired,
+          });
+          const liveSlots = liveCheck.data?.slots || [];
+          const stillOpen = liveSlots.some((sl: any) => sl.id === formData.timeSlotId);
+          if (!stillOpen) {
+            updateFormData('timeSlotId', '');
+            updateFormData('appointmentTime', '');
+            showError('The selected appointment slot is no longer available. Please choose another open slot.');
+            setCurrentStep(4);
+            return;
+          }
+        } catch {
+          // Backend bookAppointment will enforce strict transactional validation
+        }
+
         // --- INDIVIDUAL CREATION ---
         const dossierRes: any = await dossierService.createDossier({
           portalType: 'INDIVIDUAL',
@@ -309,31 +340,13 @@ export default function UnifiedWizard({ portalType: propPortalType }: UnifiedWiz
             }).catch(() => {});
           }
 
-          // Book Appointment
-          if (formData.timeSlotId || formData.appointmentDate) {
-            try {
-              if (formData.timeSlotId) {
-                await appointmentService.bookAppointment({
-                  dossierId,
-                  timeSlotId: formData.timeSlotId,
-                });
-              } else {
-                let centerLocation = 'EuroTech Main Center';
-                if (formData.visaCenter === 'lounge') centerLocation = 'EuroTech Premium Lounge';
-                else if (formData.visaCenter === 'ganja') centerLocation = 'Ganja Regional Center';
-                const slotsRes = await appointmentService.getSlots(formData.appointmentDate, centerLocation);
-                const slots = slotsRes.data?.slots || [];
-                const chosenSlot = slots.find((sl: any) => sl.slotTime === formData.appointmentTime) || slots[0];
-                if (chosenSlot) {
-                  await appointmentService.bookAppointment({
-                    dossierId,
-                    timeSlotId: chosenSlot.id,
-                  });
-                }
-              }
-            } catch (apptErr) {
-              console.warn('Appointment booking error:', apptErr);
-            }
+          // Strictly book verified open appointment slot (with full applicant groupSize)
+          if (formData.timeSlotId) {
+            await appointmentService.bookAppointment({
+              dossierId,
+              timeSlotId: formData.timeSlotId,
+              groupSize: paxRequired,
+            });
           }
 
           // Settle payment according to selected Step 5 method
@@ -367,7 +380,13 @@ export default function UnifiedWizard({ portalType: propPortalType }: UnifiedWiz
             showSuccess('Application dossier registered! You can settle the proforma invoice in Wallet & Invoices.');
           }
 
-          navigate(`/application/${dossierId}`);
+          storage.setActiveDossierId(dossierId);
+          const firstAppId = createdDossier?.applicants?.[0]?.id;
+          navigate(
+            firstAppId
+              ? `/client/application/${dossierId}/applicant/${firstAppId}`
+              : `/client/application/${dossierId}`
+          );
         } else {
           showSuccess('Application registered successfully!');
           navigate('/client');

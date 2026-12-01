@@ -4,6 +4,7 @@ const { PDFDocument, rgb, StandardFonts } = require('pdf-lib');
 const prisma = require('../../../config/db');
 const env = require('../../../config/env');
 const { fillSchengenPDF } = require('../../../utils/schengenPdfFiller.util');
+const { APPLICANT_ORDER_BY, getPrimaryApplicant } = require('../../../utils/applicantOrder.util');
 
 const uploadDir = path.resolve(env.UPLOAD_DIR);
 if (!fs.existsSync(uploadDir)) {
@@ -44,10 +45,17 @@ async function generateApplicationFormPdf(dossierId, applicantId, customData = {
     try {
       dossier = await prisma.dossier.findUnique({
         where: { id: dossierId },
-        include: { country: true, visaCategory: true, applicants: true, user: true },
+        include: {
+          country: true,
+          visaCategory: true,
+          applicants: { orderBy: APPLICANT_ORDER_BY },
+          user: true,
+        },
       });
       if (!applicant && dossier?.applicants?.length > 0) {
-        applicant = dossier.applicants.find((a) => a.id === applicantId) || dossier.applicants[0];
+        applicant =
+          dossier.applicants.find((a) => a.id === applicantId) ||
+          getPrimaryApplicant(dossier.applicants, dossier.user);
       }
     } catch (e) {
       // ignore

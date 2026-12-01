@@ -131,7 +131,7 @@ export default function ClientLayout() {
   const searchablePages = [
     { title: 'Dashboard Overview', path: '/client', category: 'General' },
     { title: 'Documents Repository & Uploads', path: '/client/documents', category: 'Documents' },
-    { title: 'Schengen Visa Application Anket', path: '/client/application', category: 'Application' },
+    { title: 'Applications & Questionnaire', path: '/client/application', category: 'Application' },
     { title: 'Consular Appointment & Biometrics', path: '/client/appointment', category: 'Appointments' },
     { title: 'Buy Value-Added Services & VIP Lounge', path: '/client/services', category: 'Services' },
     { title: 'Wallet & Consular Invoices', path: '/client/wallet', category: 'Finance' },
@@ -278,7 +278,10 @@ export default function ClientLayout() {
                   onClick={() => { setSearchQuery(''); setIsSearchOpen(false); }}
                   type="button"
                 >
-                  ✕
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.4">
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
                 </button>
               )}
             </div>

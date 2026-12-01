@@ -46,7 +46,11 @@ export default function ApplicantSwitcher({
         {applicants.map((app, index) => {
           const isActive = app.id === currentApplicantId;
           const fullName = `${app.firstName || ''} ${app.lastName || ''}`.trim() || `Applicant ${index + 1}`;
-          const isComplete = app.verifiedDocsCount > 0 && app.verifiedDocsCount >= app.documentsCount;
+          const savedPct = app.formDataJson?.formProgress;
+          const hasVcmsPct = typeof savedPct === 'number' && !isNaN(savedPct);
+          const isComplete = hasVcmsPct
+            ? savedPct >= 100
+            : app.verifiedDocsCount > 0 && app.verifiedDocsCount >= app.documentsCount;
 
           return (
             <button
@@ -59,7 +63,9 @@ export default function ApplicantSwitcher({
               <span className="pill-name">{fullName}</span>
               <span className="pill-passport">{app.passportNumber || 'No pass'}</span>
               {isComplete ? (
-                <span className="pill-status-check">Done</span>
+                <span className="pill-status-check">100%</span>
+              ) : hasVcmsPct ? (
+                <span className="pill-docs-count">{Math.round(savedPct)}%</span>
               ) : (
                 <span className="pill-docs-count">{app.documentsCount} docs</span>
               )}

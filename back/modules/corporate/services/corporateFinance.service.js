@@ -42,6 +42,12 @@ async function generateProformaInvoice({ batchId, corporateUserId, amount }) {
     throw error;
   }
 
+  if (batch.userId !== corporateUserId) {
+    const error = new Error('Access denied to this corporate batch');
+    error.statusCode = 403;
+    throw error;
+  }
+
   // Əgər faktura artıq mövcuddursa və xüsusi yeni məbləğ göndərilməyibsə, mövcud fakturanı qaytar
   if (!amount && batch.invoices && batch.invoices.length > 0) {
     return {

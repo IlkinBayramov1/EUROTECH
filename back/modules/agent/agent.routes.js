@@ -14,6 +14,7 @@ router.post('/self-fill/:groupId/:applicantId/upload', upload.single('file'), ag
 router.use(authMiddleware);
 router.use(requireRoles(['AGENT', 'AGENT_TUR_OPERATOR', 'ADMIN', 'MANAGER', 'OPERATOR']));
 
+router.get('/analytics', agentController.getAgentAnalytics);
 router.post('/groups', agentController.createGroup);
 router.get('/groups', agentController.getAgentGroups);
 router.get('/appointments', agentController.getAgentAppointments);

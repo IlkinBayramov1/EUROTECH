@@ -48,6 +48,15 @@ function computeDisplayStatus(promo, now = new Date()) {
 
 async function getEurToAznRate(tx = prisma) {
   try {
+    const catalog = await getPricingCatalog(tx);
+    const catalogRate = Number(catalog?.baseFees?.eurToAznRate || catalog?.exchangeRate);
+    if (Number.isFinite(catalogRate) && catalogRate > 0) {
+      return catalogRate;
+    }
+  } catch {
+    // Fallback to legacy EUR_TO_AZN_RATE setting below
+  }
+  try {
     const setting = await tx.systemSetting.findUnique({ where: { key: 'EUR_TO_AZN_RATE' } });
     return Number(setting?.value || DEFAULT_EUR_TO_AZN_RATE) || 1.85;
   } catch {
@@ -114,6 +123,7 @@ async function resolveTargetContext(
     scope = null,
     purpose = null,
     cartItems = null,
+    upgradePackageId = null,
     eurToAznRate = null,
   }
 ) {
@@ -266,26 +276,56 @@ async function resolveTargetContext(
     const settledCreditEur = Number((netPaidEur + confirmedDiscountEur).toFixed(2));
     const existingDueEur = Math.max(0, Number((Number(dossier.totalAmount || 0) - settledCreditEur).toFixed(2)));
 
-    // Optional dry-run cart preview for ClientServices before /services/checkout runs
+    // Optional dry-run package upgrade preview (strictly delta-scoped against locked package snapshot)
+    const hasUpgradePreview = Boolean(upgradePackageId && String(upgradePackageId).trim());
+    if (hasUpgradePreview) {
+      const { validateAndPreparePackageUpgrade } = require('../service/service.service');
+      const quote = await validateAndPreparePackageUpgrade(tx, dossier, upgradePackageId);
+      const upgradeAmountEur = Number(quote.upgradeTotalEur || 0);
+      if (upgradeAmountEur <= 0) {
+        throw httpError(400, 'No payable upgrade balance remains for this package.');
+      }
+      return {
+        portalType: dossier.portalType || resolveUserPortalType(userRole),
+        effectiveScope: 'ADDITIONAL_SERVICES',
+        countryId: dossier.countryId || null,
+        resolvedDossierId: dossier.id,
+        resolvedGroupBatchId: null,
+        resolvedInvoiceId: null,
+        originalAmountEur: upgradeAmountEur,
+        consularFeeTotalEur: 0,
+        serviceAndExtrasEligibleEur: upgradeAmountEur,
+        existingDueEur: 0,
+        pendingCartEur: upgradeAmountEur,
+        eurToAznRate: quote.eurToAznRate || rate,
+      };
+    }
+
+    // Optional dry-run cart preview for ClientServices (strictly item-scoped for standalone add-on purchases)
+    const hasCartPreview = Array.isArray(cartItems) && cartItems.length > 0;
     let pendingCartEur = 0.0;
-    if (Array.isArray(cartItems) && cartItems.length > 0) {
+    if (hasCartPreview) {
       const catalog = await getPricingCatalog(tx);
+      const { resolveServiceType } = require('../service/service.service');
       const priceMap = {};
       for (const s of catalog.services || []) {
-        if (s && s.id) priceMap[String(s.id).toUpperCase()] = Number(s.priceEur ?? s.price ?? 0);
+        if (s && s.id) priceMap[resolveServiceType(s.id)] = Number(s.priceEur ?? s.price ?? 0);
       }
       const { SERVICE_PRICES } = require('../../config/constants');
       const seenKeys = new Set();
       for (const item of cartItems) {
-        const svcType = String(item.serviceType || item.serviceId || '').trim().toUpperCase();
-        if (!svcType) continue;
+        const rawSvc = item.serviceType || item.serviceId || '';
+        if (!String(rawSvc).trim()) continue;
+        const svcType = resolveServiceType(rawSvc);
         const appId = item.applicantId && item.applicantId !== 'primary-applicant' ? item.applicantId : null;
         const dedupeKey = `${svcType}::${appId || 'ALL'}`;
         if (seenKeys.has(dedupeKey)) continue;
         seenKeys.add(dedupeKey);
 
         const alreadyActive = (dossier.services || []).some(
-          (s) => String(s.serviceType).toUpperCase() === svcType && (s.applicantId || null) === appId
+          (s) =>
+            resolveServiceType(s.serviceType) === svcType &&
+            (s.applicantId === null || (s.applicantId || null) === appId)
         );
         if (alreadyActive) continue;
 
@@ -295,13 +335,18 @@ async function resolveTargetContext(
       pendingCartEur = Number(pendingCartEur.toFixed(2));
     }
 
-    const originalAmountEur = Number((existingDueEur + pendingCartEur).toFixed(2));
+    const isItemScopedAddonCart = hasCartPreview;
+    const originalAmountEur = isItemScopedAddonCart
+      ? pendingCartEur
+      : Number((existingDueEur + pendingCartEur).toFixed(2));
     if (originalAmountEur <= 0) {
       throw httpError(400, 'No payable balance remains for this dossier.');
     }
 
     const totalGovFee = computeConsularFeeForDossier(dossier);
-    const unpaidGovPortion = Math.max(0, Number((totalGovFee - settledCreditEur).toFixed(2)));
+    const unpaidGovPortion = isItemScopedAddonCart
+      ? 0
+      : Math.max(0, Number((totalGovFee - settledCreditEur).toFixed(2)));
     const consularFeeTotalEur = Math.min(originalAmountEur, unpaidGovPortion);
     const serviceAndExtrasEligibleEur = Math.max(0, Number((originalAmountEur - consularFeeTotalEur).toFixed(2)));
 
@@ -309,7 +354,7 @@ async function resolveTargetContext(
       String(scope || '').toUpperCase() === 'ADDITIONAL_SERVICES' ||
       purposeUpper.includes('VALUE-ADDED') ||
       purposeUpper.includes('ADDITIONAL_SERVICES') ||
-      (Array.isArray(cartItems) && cartItems.length > 0);
+      hasCartPreview;
 
     return {
       portalType: dossier.portalType || resolveUserPortalType(userRole),
@@ -502,6 +547,7 @@ async function validatePromoCode({
   purpose = null,
   source = null,
   cartItems = null,
+  upgradePackageId = null,
 }) {
   if (String(source || '').toUpperCase() === 'WIZARD_5_STEP') {
     throw httpError(400, 'Promo codes are not applicable in the 5-step application wizard.');
@@ -522,6 +568,7 @@ async function validatePromoCode({
     scope,
     purpose,
     cartItems,
+    upgradePackageId,
   });
 
   // Note: ignore user's own stale pending-card RESERVED rows when previewing

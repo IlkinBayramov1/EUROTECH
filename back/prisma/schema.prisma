@@ -50,6 +50,15 @@ enum DocumentStatus {
   REJECTED
 }
 
+enum AdditionalDocumentRequestStatus {
+  REQUESTED
+  UPLOADED
+  VERIFIED
+  NEEDS_CORRECTION
+  REJECTED
+  CANCELLED
+}
+
 enum AppointmentStatus {
   PENDING
   CONFIRMED
@@ -254,9 +263,11 @@ model User {
   corporateInvoices       CorporateInvoice[]
   departments             CorporateDepartment[]
   bankPaymentReceipts     BankPaymentReceipt[]
-  agentTier               AgentTier               @default(BRONZE)
-  createdPromoCodes       PromoCode[]             @relation("PromoCodeCreatedBy")
-  promoRedemptions        PromoCodeRedemption[]
+  agentTier                   AgentTier                   @default(BRONZE)
+  adminPermissionsJson        Json?
+  createdPromoCodes           PromoCode[]                 @relation("PromoCodeCreatedBy")
+  promoRedemptions            PromoCodeRedemption[]
+  requestedAdditionalDocs     AdditionalDocumentRequest[] @relation("RequestedAdditionalDocuments")
 }
 
 model PasswordResetToken {
@@ -428,6 +439,7 @@ model Dossier {
   appliedPromoCode    String?
   totalAmount         Float                  @default(200.0)
   paymentStatus       PaymentStatus          @default(PENDING)
+  packageSnapshotJson Json?
   gdprConsent         Boolean                @default(false)
   gdprConsentAt       DateTime?
   unpaidCancelledAt   DateTime?
@@ -439,9 +451,10 @@ model Dossier {
   services            AdditionalService[]
   transactions        Transaction[]
   appointments        Appointment[]
-  statusHistory       DossierStatusHistory[]
-  bankPaymentReceipts BankPaymentReceipt[]
-  promoRedemptions    PromoCodeRedemption[]
+  statusHistory              DossierStatusHistory[]
+  bankPaymentReceipts        BankPaymentReceipt[]
+  promoRedemptions           PromoCodeRedemption[]
+  additionalDocumentRequests AdditionalDocumentRequest[]
 
   @@index([userId, status])
   @@index([portalType, createdAt])
@@ -462,15 +475,19 @@ model Applicant {
   nationality             String?
   gender                  String?
   familyRole              FamilyRole          @default(PRIMARY)
+  displayOrder            Int                 @default(0)
+  createdAt               DateTime            @default(now())
   formDataJson            Json?
   selfFillTokenHash       String?             @unique @db.VarChar(64)
   selfFillExpiresAt       DateTime?
   selfFillCompletedAt     DateTime?
-  documents               ApplicantDocument[]
-  services                AdditionalService[]
-  questionAnswers         ApplicantQuestionAnswer[]
+  documents                  ApplicantDocument[]
+  services                   AdditionalService[]
+  questionAnswers            ApplicantQuestionAnswer[]
+  additionalDocumentRequests AdditionalDocumentRequest[]
 
   @@index([passportNumberHash])
+  @@index([dossierId, displayOrder])
 }
 
 
@@ -494,13 +511,40 @@ model ApplicantDocument {
   isSharedWithFamily   Boolean            @default(false)
   status               DocumentStatus     @default(PENDING)
   operatorNotes        String?
-  reviewedByUserId     String?
-  reviewedAt           DateTime?
-  createdAt            DateTime           @default(now())
+  reviewedByUserId          String?
+  reviewedAt                DateTime?
+  createdAt                 DateTime                   @default(now())
+  additionalDocumentRequest AdditionalDocumentRequest? @relation("AdditionalRequestDocument")
 
   @@index([dossierId, applicantId])
   @@index([corporateEmployeeId])
   @@index([status])
+}
+
+model AdditionalDocumentRequest {
+  id                 String                          @id @default(uuid())
+  dossierId          String
+  dossier            Dossier                         @relation(fields: [dossierId], references: [id], onDelete: Cascade)
+  applicantId        String
+  applicant          Applicant                       @relation(fields: [applicantId], references: [id], onDelete: Cascade)
+  requestedByUserId  String?
+  requestedBy        User?                           @relation("RequestedAdditionalDocuments", fields: [requestedByUserId], references: [id], onDelete: SetNull)
+  documentCode       String
+  title              String
+  description        String                          @db.Text
+  isMandatory        Boolean                         @default(true)
+  dueDate            DateTime?
+  status             AdditionalDocumentRequestStatus @default(REQUESTED)
+  uploadedDocumentId String?                         @unique
+  uploadedDocument   ApplicantDocument?              @relation("AdditionalRequestDocument", fields: [uploadedDocumentId], references: [id], onDelete: SetNull)
+  adminNotes         String?                         @db.Text
+  notifiedAt         DateTime?
+  createdAt          DateTime                        @default(now())
+  updatedAt          DateTime                        @updatedAt
+
+  @@index([dossierId, applicantId, status])
+  @@index([applicantId, status])
+  @@index([dossierId, createdAt])
 }
 
 model AdditionalService {

@@ -15,6 +15,9 @@ interface DocumentItem {
     docType: string;
     purposeDocumentConfigId?: string;
     globalDocumentCode?: string;
+    additionalDocumentRequestId?: string;
+    isAdditionalOfficerRequest?: boolean;
+    dueDate?: string | null;
     title: string;
     description: string;
     status: DocStatus;
@@ -78,11 +81,21 @@ export default function ClientDocuments() {
 
         const allDocs = currentDossier.documents || [];
         let requiredDocTypes = currentDossier.visaCategory?.requiredDocTypes || [];
+        let additionalRequests: any[] = Array.isArray(currentDossier.additionalDocumentRequests)
+            ? currentDossier.additionalDocumentRequests.filter(
+                  (r: any) => r.applicantId === targetAppId && r.status !== 'CANCELLED'
+              )
+            : [];
 
         try {
             const vcmsRes = await vcmsApi.getApplicantAnswers(currentDossier.id, targetAppId);
             const vcmsDocs = vcmsRes.data?.schema?.documents || [];
             const answersMap = vcmsRes.data?.answersByQuestionCode || {};
+            if (Array.isArray(vcmsRes.data?.additionalDocumentRequests)) {
+                additionalRequests = vcmsRes.data.additionalDocumentRequests.filter(
+                    (r: any) => r.status !== 'CANCELLED'
+                );
+            }
             if (vcmsDocs.length > 0) {
                 requiredDocTypes = vcmsDocs
                     .map((d: any) => {
@@ -103,7 +116,50 @@ export default function ClientDocuments() {
             // fallback to legacy requiredDocTypes
         }
 
-        const builtItems: DocumentItem[] = requiredDocTypes.map((req: any) => {
+        const customAdditionalItems: DocumentItem[] = additionalRequests.map((req: any) => {
+            const linkedDoc =
+                req.uploadedDocument ||
+                allDocs.find(
+                    (d: any) =>
+                        d.id === req.uploadedDocumentId ||
+                        (d.applicantId === targetAppId &&
+                            (d.requiredDocumentType === req.documentCode ||
+                                d.globalDocumentCode === req.documentCode))
+                ) ||
+                null;
+
+            let status: DocStatus = 'missing';
+            if (linkedDoc) {
+                if (linkedDoc.status === 'VERIFIED') status = 'verified';
+                else if (linkedDoc.status === 'NEEDS_CORRECTION' || linkedDoc.status === 'REJECTED') status = 'rejected';
+                else status = 'review';
+            }
+
+            return {
+                id: `add-req-${req.id}`,
+                backendDocId: linkedDoc?.id,
+                docType: req.documentCode,
+                globalDocumentCode: req.documentCode,
+                additionalDocumentRequestId: req.id,
+                isAdditionalOfficerRequest: true,
+                dueDate: req.dueDate || null,
+                title: req.title,
+                description: req.description,
+                status,
+                icon: getDocumentIcon(req.title),
+                feedback: linkedDoc?.operatorNotes || req.adminNotes || undefined,
+                fileName: linkedDoc?.fileName,
+                fileSize: linkedDoc?.fileSize,
+                fileUrl: linkedDoc?.fileUrl,
+                isMandatory: req.isMandatory !== false,
+                isSharedWithFamily: false,
+                isInheritedFromFamily: false,
+            };
+        });
+
+        const builtItems: DocumentItem[] = [
+            ...customAdditionalItems,
+            ...requiredDocTypes.map((req: any) => {
             const docCode = req.code || req.documentCode;
             const directDoc = allDocs.find(
                 (d: any) =>
@@ -152,7 +208,8 @@ export default function ClientDocuments() {
                 isSharedWithFamily: Boolean(found?.isSharedWithFamily),
                 isInheritedFromFamily: Boolean(sharedDoc && !directDoc),
             };
-        });
+        }),
+        ];
 
         setDocuments(builtItems);
     }, []);
@@ -244,7 +301,7 @@ export default function ClientDocuments() {
             }
 
             if (currentDossierId && currentApplicantId) {
-                const isSharable = SHARABLE_TYPES.includes(docType);
+                const isSharable = SHARABLE_TYPES.includes(docType) && !documents.find((d) => d.id === docId)?.isAdditionalOfficerRequest;
                 const docItem = documents.find((d) => d.id === docId);
                 const res = await documentService.uploadDocument({
                     dossierId: currentDossierId,
@@ -252,7 +309,8 @@ export default function ClientDocuments() {
                     requiredDocumentType: docType,
                     purposeDocumentConfigId: docItem?.purposeDocumentConfigId,
                     globalDocumentCode: docItem?.globalDocumentCode,
-                    isMandatory: true,
+                    additionalDocumentRequestId: docItem?.additionalDocumentRequestId,
+                    isMandatory: docItem?.isMandatory ?? true,
                     isSharedWithFamily: isSharable,
                     file,
                 } as any);
@@ -628,7 +686,36 @@ export default function ClientDocuments() {
 
                             <div className="doc-card-info">
                                 <div className="doc-card-header">
-                                    <h3>{doc.title}</h3>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                        <h3>{doc.title}</h3>
+                                        {doc.isAdditionalOfficerRequest && (
+                                            <span
+                                                style={{
+                                                    fontSize: '0.7rem',
+                                                    fontWeight: 700,
+                                                    textTransform: 'uppercase',
+                                                    padding: '2px 8px',
+                                                    borderRadius: 999,
+                                                    background: '#FEF3C7',
+                                                    color: '#92400E',
+                                                    border: '1px solid #FCD34D',
+                                                }}
+                                            >
+                                                Officer Request
+                                            </span>
+                                        )}
+                                        {doc.dueDate && (
+                                            <span
+                                                style={{
+                                                    fontSize: '0.72rem',
+                                                    fontWeight: 600,
+                                                    color: '#B45309',
+                                                }}
+                                            >
+                                                Due: {String(doc.dueDate).split('T')[0]}
+                                            </span>
+                                        )}
+                                    </div>
                                     {renderStatusBadge(doc.status)}
                                 </div>
                                 <p className="doc-explanatory-text">{doc.description}</p>

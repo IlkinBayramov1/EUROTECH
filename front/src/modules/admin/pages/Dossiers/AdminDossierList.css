@@ -300,3 +300,213 @@
   color: #64748B;
   margin: 0 0 20px;
 }
+
+/* --- GROUP & CORPORATE MULTI-APPLICANT ROSTER DISPLAY --- */
+.group-batch-code-sub {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #475569;
+  margin-top: 2px;
+}
+
+.dossier-group-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.dossier-member-count-pill {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: #EFF6FF;
+  color: #1D4ED8;
+  border: 1px solid #BFDBFE;
+  white-space: nowrap;
+}
+
+.dossier-partner-meta {
+  font-size: 0.76rem;
+  color: #64748B;
+  margin-top: 2px;
+}
+
+.dossier-inline-roster {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+  max-width: 400px;
+}
+
+.dossier-empty-roster-note {
+  font-size: 0.75rem;
+  color: #94A3B8;
+  font-style: italic;
+}
+
+.dossier-member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid #CBD5E1;
+  background: #F8FAFC;
+  color: #1E293B;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.dossier-member-chip:hover {
+  border-color: #2563EB;
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.member-chip-num {
+  color: #64748B;
+  font-weight: 700;
+}
+
+.dossier-roster-toggle-btn {
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid #BFDBFE;
+  background: #EFF6FF;
+  color: #1D4ED8;
+  font-size: 0.73rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.dossier-roster-toggle-btn:hover {
+  background: #DBEAFE;
+  border-color: #3B82F6;
+}
+
+.passports-stack-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.passport-more-btn {
+  border: none;
+  background: transparent;
+  color: #2563EB;
+  font-size: 0.73rem;
+  font-weight: 700;
+  padding: 0;
+  cursor: pointer;
+}
+
+.passport-more-btn:hover {
+  text-decoration: underline;
+}
+
+.dossier-roster-subrow td {
+  background: #F8FAFC !important;
+  padding: 12px 18px 16px !important;
+  border-bottom: 1px solid #CBD5E1 !important;
+}
+
+.roster-subpanel {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+}
+
+.roster-subpanel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: #F1F5F9;
+  border-bottom: 1px solid #E2E8F0;
+  font-size: 0.82rem;
+  color: #0F172A;
+}
+
+.roster-mini-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.roster-mini-table th {
+  text-align: left;
+  padding: 8px 12px;
+  font-size: 0.71rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: #64748B;
+  background: #F8FAFC;
+  border-bottom: 1px solid #E2E8F0;
+}
+
+.roster-mini-table td {
+  padding: 8px 12px;
+  font-size: 0.81rem;
+  color: #1E293B;
+  border-bottom: 1px solid #F1F5F9;
+  background: #FFFFFF !important;
+}
+
+.roster-mini-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.btn-inspect-member {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #CBD5E1;
+  background: #FFFFFF;
+  color: #1D4ED8;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.btn-inspect-member:hover {
+  background: #EFF6FF;
+  border-color: #2563EB;
+}
+
+/* Search Match Highlight inside Group Roster */
+.dossier-member-chip.is-search-match {
+  background: #FEF3C7;
+  border-color: #F59E0B;
+  color: #78350F;
+}
+
+.member-match-tag {
+  font-size: 0.66rem;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: #F59E0B;
+  color: #FFFFFF;
+  text-transform: uppercase;
+}
+
+.roster-mini-table tbody tr.roster-row-match td {
+  background: #FFFBEB !important;
+}
+
+.passport-text.passport-match {
+  background: #FEF3C7;
+  border-color: #F59E0B;
+  color: #78350F;
+  font-weight: 700;
+}

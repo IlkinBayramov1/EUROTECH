@@ -37,6 +37,33 @@ async function updateDossierPackage(req, res) {
   }
 }
 
+async function upgradeDossierPackage(req, res) {
+  try {
+    const { dossierId } = req.params;
+    const { packageId, paymentMethod, promoCode, idempotencyKey } = req.body || {};
+    const result = await serviceService.upgradeDossierPackage({
+      dossierId,
+      packageId,
+      paymentMethod: paymentMethod || 'WALLET',
+      promoCode: promoCode || null,
+      idempotencyKey: idempotencyKey || null,
+      user: req.user,
+    });
+    return ApiResponse.success(
+      res,
+      result,
+      result?.zeroDueSettled
+        ? `Package upgraded to ${result.package?.name || packageId}`
+        : String(paymentMethod || 'WALLET').toUpperCase() === 'CARD'
+          ? 'Payment intent created for package upgrade'
+          : `Package upgraded to ${result.package?.name || packageId}`,
+      201
+    );
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
 async function addService(req, res) {
   try {
     const { dossierId, applicantId, serviceType, metadataJson } = req.body;
@@ -70,6 +97,33 @@ async function checkoutServices(req, res) {
   }
 }
 
+async function purchaseServices(req, res) {
+  try {
+    const { dossierId, items, paymentMethod, promoCode, idempotencyKey } = req.body || {};
+    const result = await serviceService.purchaseAddonServices({
+      dossierId,
+      user: req.user,
+      items,
+      paymentMethod: paymentMethod || 'WALLET',
+      promoCode: promoCode || null,
+      idempotencyKey: idempotencyKey || null,
+    });
+
+    return ApiResponse.success(
+      res,
+      result,
+      result?.zeroDueSettled
+        ? 'Services activated successfully'
+        : String(paymentMethod || 'WALLET').toUpperCase() === 'CARD'
+          ? 'Payment intent created for selected services'
+          : 'Services purchased and activated successfully',
+      201
+    );
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
 async function removeService(req, res) {
   try {
     const { serviceId } = req.params;
@@ -84,7 +138,9 @@ async function removeService(req, res) {
 module.exports = {
   getServiceCatalog,
   updateDossierPackage,
+  upgradeDossierPackage,
   addService,
   checkoutServices,
+  purchaseServices,
   removeService,
 };

@@ -1,4 +1,5 @@
 const promoService = require('./promo.service');
+const promoReportExportService = require('./services/promoReportExport.service');
 const ApiResponse = require('../../core/api.response');
 
 async function validatePromo(req, res) {
@@ -14,6 +15,7 @@ async function validatePromo(req, res) {
       source,
       cartItems,
       items,
+      upgradePackageId,
     } = req.body || {};
 
     const result = await promoService.validatePromoCode({
@@ -27,6 +29,7 @@ async function validatePromo(req, res) {
       purpose: purpose || null,
       source: source || null,
       cartItems: cartItems || items || null,
+      upgradePackageId: upgradePackageId || null,
     });
 
     return ApiResponse.success(res, result, 'Promo code validated successfully');
@@ -116,6 +119,28 @@ async function deleteAdminPromo(req, res) {
   }
 }
 
+async function previewAdminPromoExport(req, res) {
+  try {
+    const preview = await promoReportExportService.previewPromoExport(req.body || {});
+    return ApiResponse.success(res, preview, 'Promo report preview generated successfully');
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
+async function exportAdminPromoReport(req, res) {
+  try {
+    const result = await promoReportExportService.generatePromoExportReport(req.body || {}, req.user?.id);
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${result.fileName}"`);
+    res.setHeader('X-Export-Row-Count', String(result.rowCount));
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-Export-Row-Count');
+    return res.status(200).send(result.buffer);
+  } catch (error) {
+    return ApiResponse.error(res, error.message, error.statusCode || 400);
+  }
+}
+
 module.exports = {
   validatePromo,
   listAdminPromos,
@@ -126,4 +151,6 @@ module.exports = {
   updateAdminPromo,
   toggleAdminPromoStatus,
   deleteAdminPromo,
+  previewAdminPromoExport,
+  exportAdminPromoReport,
 };

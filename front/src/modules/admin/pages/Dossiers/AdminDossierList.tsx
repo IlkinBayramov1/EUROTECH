@@ -9,21 +9,46 @@ export default function AdminDossierList() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   // URL Query Param state synchronization
-  const initialStatus = searchParams.get('status') || 'ALL';
-  const initialPortal = searchParams.get('portalType') || 'ALL';
-  const initialSearch = searchParams.get('search') || '';
-  const initialPage = parseInt(searchParams.get('page') || '1', 10);
+  const urlStatus = searchParams.get('status') || 'ALL';
+  const urlPortal = searchParams.get('portalType') || 'ALL';
+  const urlSearch = searchParams.get('search') || '';
+  const urlPage = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
 
-  const [statusFilter, setStatusFilter] = useState<string>(initialStatus);
-  const [portalFilter, setPortalFilter] = useState<string>(initialPortal);
-  const [searchQuery, setSearchQuery] = useState<string>(initialSearch);
-  const [currentPage, setCurrentPage] = useState<number>(initialPage);
+  const [statusFilter, setStatusFilter] = useState<string>(urlStatus);
+  const [portalFilter, setPortalFilter] = useState<string>(urlPortal);
+  const [searchQuery, setSearchQuery] = useState<string>(urlSearch);
+  const [debouncedSearch, setDebouncedSearch] = useState<string>(urlSearch);
+  const [currentPage, setCurrentPage] = useState<number>(urlPage);
 
   const [dossiers, setDossiers] = useState<AdminDossier[]>([]);
+  const [expandedRosterIds, setExpandedRosterIds] = useState<Record<string, boolean>>({});
   const [totalCount, setTotalCount] = useState<number>(0);
   const [totalPages, setTotalPages] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(10);
   const [loading, setLoading] = useState<boolean>(true);
+
+  // Sync local filters whenever URL query params change (e.g. Global Topbar Search while already on /admin/dossiers)
+  useEffect(() => {
+    setStatusFilter(urlStatus);
+    setPortalFilter(urlPortal);
+    setSearchQuery(urlSearch);
+    setDebouncedSearch(urlSearch);
+    setCurrentPage(urlPage);
+  }, [urlStatus, urlPortal, urlSearch, urlPage]);
+
+  // Debounce direct typing in the local search input and always reset to page 1
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const next = searchQuery.trim();
+      setDebouncedSearch((prev) => {
+        if (prev !== next) {
+          setCurrentPage(1);
+        }
+        return next;
+      });
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   const fetchDossiers = useCallback(async () => {
     setLoading(true);
@@ -31,22 +56,36 @@ export default function AdminDossierList() {
       const res = await adminService.getAllDossiers({
         status: statusFilter,
         portalType: portalFilter,
-        search: searchQuery.trim() || undefined,
+        search: debouncedSearch || undefined,
         page: currentPage,
         limit: pageSize,
       });
 
       if (res.data) {
-        setDossiers(res.data.dossiers || []);
+        const loadedDossiers = res.data.dossiers || [];
+        setDossiers(loadedDossiers);
         setTotalCount(res.data.total || 0);
         setTotalPages(res.data.totalPages || 1);
+
+        // Auto-expand group roster when search matched a specific applicant inside a group/multi-applicant dossier
+        if (debouncedSearch) {
+          const autoExpanded: Record<string, boolean> = {};
+          for (const d of loadedDossiers) {
+            const matchedIds = Array.isArray(d.matchedApplicantIds) ? d.matchedApplicantIds : [];
+            const isMulti = (d.applicants?.length || 0) > 1 || d.portalType !== 'INDIVIDUAL';
+            if (isMulti && matchedIds.length > 0) {
+              autoExpanded[d.id] = true;
+            }
+          }
+          setExpandedRosterIds((prev) => ({ ...prev, ...autoExpanded }));
+        }
       }
     } catch (err) {
       console.warn('Failed to fetch dossiers for admin:', err);
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, portalFilter, searchQuery, currentPage, pageSize]);
+  }, [statusFilter, portalFilter, debouncedSearch, currentPage, pageSize]);
 
   useEffect(() => {
     fetchDossiers();
@@ -54,15 +93,17 @@ export default function AdminDossierList() {
 
   // Update query params on filter change
   const handleFilterApply = (newStatus: string, newPortal: string, newSearch: string) => {
+    const trimmedSearch = newSearch.trim();
     setStatusFilter(newStatus);
     setPortalFilter(newPortal);
     setSearchQuery(newSearch);
+    setDebouncedSearch(trimmedSearch);
     setCurrentPage(1);
 
     const params: Record<string, string> = {};
     if (newStatus !== 'ALL') params.status = newStatus;
     if (newPortal !== 'ALL') params.portalType = newPortal;
-    if (newSearch) params.search = newSearch;
+    if (trimmedSearch) params.search = trimmedSearch;
     setSearchParams(params);
   };
 
@@ -201,9 +242,9 @@ export default function AdminDossierList() {
               <thead>
                 <tr>
                   <th>Dossier Code</th>
-                  <th>Primary Applicant</th>
-                  <th>Passport No.</th>
-                  <th>Destination & Category</th>
+                  <th>Applicants / Group Roster</th>
+                  <th>Passports</th>
+                  <th>Destination &amp; Category</th>
                   <th>Channel</th>
                   <th>Appointment</th>
                   <th>Fee</th>
@@ -213,66 +254,257 @@ export default function AdminDossierList() {
               </thead>
               <tbody>
                 {dossiers.map((d) => {
-                  const primaryApplicant = d.applicants?.[0];
-                  const passportNum = primaryApplicant?.passportNumber || d.user?.phone || '—';
-                  const appointmentStr = d.appointmentDate 
+                  const allApplicants = Array.isArray(d.applicants) ? d.applicants : [];
+                  const matchedIdSet = new Set(Array.isArray(d.matchedApplicantIds) ? d.matchedApplicantIds : []);
+                  const primaryApplicant =
+                    allApplicants.find((a) => a.familyRole === 'PRIMARY') || allApplicants[0];
+                  const isGroupOrCorp =
+                    d.portalType === 'GROUP_AGENT' || d.portalType === 'CORPORATE' || Boolean(d.groupBatch);
+                  const isRosterExpanded = Boolean(expandedRosterIds[d.id]);
+                  const inlineApplicants = allApplicants.slice(0, 5);
+                  const hiddenApplicantsCount = Math.max(0, allApplicants.length - inlineApplicants.length);
+                  const matchedPassportApplicant =
+                    allApplicants.find((a) => matchedIdSet.has(a.id)) || primaryApplicant;
+                  const passportNum = matchedPassportApplicant?.passportNumber || d.user?.phone || '-';
+                  const extraPassportsCount = Math.max(0, allApplicants.length - 1);
+                  const appointmentStr = d.appointmentDate
                     ? new Date(d.appointmentDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-                    : (d.appointments?.[0]?.timeSlot?.date ? new Date(d.appointments[0].timeSlot.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : 'Not Booked');
+                    : d.appointments?.[0]?.timeSlot?.date
+                      ? new Date(d.appointments[0].timeSlot.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+                      : 'Not Booked';
 
                   return (
-                    <tr 
-                      key={d.id} 
-                      className="table-row-hover"
-                      onClick={() => navigate(`/admin/dossiers/${d.id}`)}
-                    >
-                      <td>
-                        <div className="dossier-code-cell">
-                          <span className="code-text">{d.dossierNumber}</span>
-                          <span className="code-date">{new Date(d.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="user-cell">
-                          <strong>{primaryApplicant ? `${primaryApplicant.firstName} ${primaryApplicant.lastName}` : (d.user?.fullName || 'Applicant')}</strong>
-                          <span>{d.user?.email || '—'}</span>
-                        </div>
-                      </td>
-                      <td>
-                        <span className="passport-text">{passportNum}</span>
-                      </td>
-                      <td>
-                        <div className="destination-cell">
-                          <span className="dest-name">{d.country?.nameEn || d.country?.nameAz || 'Schengen'}</span>
-                          <span className="dest-category">{d.visaCategory?.nameEn || d.visaCategory?.nameAz || 'Visa'}</span>
-                        </div>
-                      </td>
-                      <td>{getPortalBadge(d.portalType)}</td>
-                      <td>
-                        <div className="appointment-cell">
-                          <span className="appt-date">{appointmentStr}</span>
-                          <span className="appt-loc">{d.appointmentLocation || d.appointments?.[0]?.timeSlot?.location || 'Center'}</span>
-                        </div>
-                      </td>
-                      <td>
-                        <span className="fee-cell">{formatCurrency(d.totalAmount || 0)}</span>
-                      </td>
-                      <td>
-                        <span className={`admin-badge ${getStatusBadgeClass(d.status)}`}>
-                          {d.status.replace(/_/g, ' ')}
-                        </span>
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <button 
-                          className="btn-examine"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            navigate(`/admin/dossiers/${d.id}`);
-                          }}
-                        >
-                          Review Desk →
-                        </button>
-                      </td>
-                    </tr>
+                    <React.Fragment key={d.id}>
+                      <tr
+                        className="table-row-hover"
+                        onClick={() => navigate(`/admin/dossiers/${d.id}`)}
+                      >
+                        <td>
+                          <div className="dossier-code-cell">
+                            <span className="code-text">{d.dossierNumber}</span>
+                            {d.groupBatch?.code && (
+                              <span className="group-batch-code-sub">{d.groupBatch.code}</span>
+                            )}
+                            <span className="code-date">
+                              {new Date(d.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                            </span>
+                          </div>
+                        </td>
+                        <td>
+                          <div className="user-cell">
+                            {isGroupOrCorp ? (
+                              <>
+                                <div className="dossier-group-title-row">
+                                  <strong>
+                                    {d.groupBatch?.name || d.user?.companyName || d.user?.fullName || 'Group Application'}
+                                  </strong>
+                                  <span className="dossier-member-count-pill">
+                                    {allApplicants.length} {allApplicants.length === 1 ? 'Applicant' : 'Applicants'}
+                                  </span>
+                                </div>
+                                <span className="dossier-partner-meta">
+                                  {d.user?.companyName || d.user?.fullName || 'Partner'} &middot; {d.user?.email || '-'}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <div className="dossier-group-title-row">
+                                  <strong>
+                                    {primaryApplicant
+                                      ? `${primaryApplicant.firstName} ${primaryApplicant.lastName}`.trim()
+                                      : d.user?.fullName || 'Applicant'}
+                                  </strong>
+                                  {allApplicants.length > 1 && (
+                                    <span className="dossier-member-count-pill">
+                                      +{allApplicants.length - 1} co-app
+                                    </span>
+                                  )}
+                                </div>
+                                <span>{d.user?.email || '-'}</span>
+                              </>
+                            )}
+
+                            {(isGroupOrCorp || allApplicants.length > 1) && (
+                              <div className="dossier-inline-roster" onClick={(e) => e.stopPropagation()}>
+                                {allApplicants.length === 0 ? (
+                                  <span className="dossier-empty-roster-note">No applicants added to this group yet</span>
+                                ) : (
+                                  <>
+                                    {inlineApplicants.map((app, idx) => {
+                                      const fullName =
+                                        `${app.firstName || ''} ${app.lastName || ''}`.trim() || `Applicant #${idx + 1}`;
+                                      const isMatch = matchedIdSet.has(app.id);
+                                      return (
+                                        <button
+                                          key={app.id}
+                                          type="button"
+                                          className={`dossier-member-chip ${isMatch ? 'is-search-match' : ''}`}
+                                          title={`Inspect ${fullName}${app.passportNumber ? ` (${app.passportNumber})` : ''}`}
+                                          onClick={() => navigate(`/admin/dossiers/${d.id}?applicantId=${app.id}`)}
+                                        >
+                                          <span className="member-chip-num">#{idx + 1}</span>
+                                          <span>{fullName}</span>
+                                          {isMatch && <span className="member-match-tag">Match</span>}
+                                        </button>
+                                      );
+                                    })}
+                                    {(hiddenApplicantsCount > 0 || allApplicants.length > 1) && (
+                                      <button
+                                        type="button"
+                                        className="dossier-roster-toggle-btn"
+                                        onClick={() =>
+                                          setExpandedRosterIds((prev) => ({
+                                            ...prev,
+                                            [d.id]: !prev[d.id],
+                                          }))
+                                        }
+                                      >
+                                        {isRosterExpanded
+                                          ? 'Hide full roster'
+                                          : hiddenApplicantsCount > 0
+                                            ? `Show all ${allApplicants.length} applicants (+${hiddenApplicantsCount})`
+                                            : `View all ${allApplicants.length} details`}
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <div className="passports-stack-cell">
+                            <span className="passport-text">{passportNum}</span>
+                            {extraPassportsCount > 0 && (
+                              <button
+                                type="button"
+                                className="passport-more-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedRosterIds((prev) => ({ ...prev, [d.id]: !prev[d.id] }));
+                                }}
+                              >
+                                +{extraPassportsCount} more
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <div className="destination-cell">
+                            <span className="dest-name">{d.country?.nameEn || d.country?.nameAz || 'Schengen'}</span>
+                            <span className="dest-category">{d.visaCategory?.nameEn || d.visaCategory?.nameAz || 'Visa'}</span>
+                          </div>
+                        </td>
+                        <td>{getPortalBadge(d.portalType)}</td>
+                        <td>
+                          <div className="appointment-cell">
+                            <span className="appt-date">{appointmentStr}</span>
+                            <span className="appt-loc">{d.appointmentLocation || d.appointments?.[0]?.timeSlot?.location || 'Center'}</span>
+                          </div>
+                        </td>
+                        <td>
+                          <span className="fee-cell">{formatCurrency(d.totalAmount || 0)}</span>
+                        </td>
+                        <td>
+                          <span className={`admin-badge ${getStatusBadgeClass(d.status)}`}>
+                            {d.status.replace(/_/g, ' ')}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <button
+                            className="btn-examine"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              navigate(`/admin/dossiers/${d.id}`);
+                            }}
+                          >
+                            Review Desk &rarr;
+                          </button>
+                        </td>
+                      </tr>
+
+                      {isRosterExpanded && allApplicants.length > 0 && (
+                        <tr className="dossier-roster-subrow">
+                          <td colSpan={9}>
+                            <div className="roster-subpanel">
+                              <div className="roster-subpanel-head">
+                                <strong>
+                                  Complete Group Roster &mdash; {d.groupBatch?.name || d.dossierNumber} ({allApplicants.length}{' '}
+                                  {allApplicants.length === 1 ? 'Applicant' : 'Applicants'})
+                                </strong>
+                                <button
+                                  type="button"
+                                  className="dossier-roster-toggle-btn"
+                                  onClick={() =>
+                                    setExpandedRosterIds((prev) => ({ ...prev, [d.id]: false }))
+                                  }
+                                >
+                                  Collapse
+                                </button>
+                              </div>
+                              <table className="roster-mini-table">
+                                <thead>
+                                  <tr>
+                                    <th>#</th>
+                                    <th>Applicant Full Name</th>
+                                    <th>Role / Department</th>
+                                    <th>Passport No.</th>
+                                    <th>Nationality</th>
+                                    <th>Docs</th>
+                                    <th style={{ textAlign: 'right' }}>Open</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {allApplicants.map((app, idx) => {
+                                    const fullName =
+                                      `${app.firstName || ''} ${app.lastName || ''}`.trim() || `Applicant #${idx + 1}`;
+                                    const deptOrRole =
+                                      app.formDataJson?.department ||
+                                      app.formDataJson?.jobTitle ||
+                                      (app.familyRole === 'PRIMARY'
+                                        ? isGroupOrCorp
+                                          ? 'Group Lead'
+                                          : 'Primary Applicant'
+                                        : isGroupOrCorp
+                                          ? 'Group Member'
+                                          : app.familyRole || 'Co-Applicant');
+                                    const docsCount = app._count?.documents ?? app.documents?.length ?? 0;
+                                    const isRowMatch = matchedIdSet.has(app.id);
+
+                                    return (
+                                      <tr key={app.id} className={isRowMatch ? 'roster-row-match' : ''}>
+                                        <td>#{idx + 1}</td>
+                                        <td>
+                                          <strong>{fullName}</strong>
+                                          {isRowMatch && <span className="member-match-tag" style={{ marginLeft: 8 }}>Search Match</span>}
+                                        </td>
+                                        <td>{deptOrRole}</td>
+                                        <td>
+                                          <span className={`passport-text ${isRowMatch ? 'passport-match' : ''}`}>
+                                            {app.passportNumber || '-'}
+                                          </span>
+                                        </td>
+                                        <td>{app.nationality || 'AZ'}</td>
+                                        <td>{docsCount}</td>
+                                        <td style={{ textAlign: 'right' }}>
+                                          <button
+                                            type="button"
+                                            className="btn-inspect-member"
+                                            onClick={() => navigate(`/admin/dossiers/${d.id}?applicantId=${app.id}`)}
+                                          >
+                                            Inspect &rarr;
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })}
               </tbody>

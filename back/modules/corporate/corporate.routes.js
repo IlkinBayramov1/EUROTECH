@@ -3,20 +3,24 @@ const router = express.Router();
 const corporateController = require('./corporate.controller');
 const authMiddleware = require('../../middlewares/auth.middleware');
 const { requireRoles } = require('../../middlewares/role.middleware');
+const upload = require('../../middlewares/upload.middleware');
 
-// Public guest delegation profile route
+// Public guest delegation profile, form submit & document upload routes
 router.get('/delegation/profile', corporateController.getDelegationProfile);
 router.post('/delegation/submit', corporateController.submitDelegationForm);
+router.post('/delegation/upload', upload.single('file'), corporateController.uploadDelegationDocument);
 
 // Protected Corporate HR routes
 router.use(authMiddleware);
-router.use(requireRoles(['CORPORATE_HR', 'ADMIN', 'MANAGER']));
+router.use(requireRoles(['CORPORATE_HR', 'CORPORATE', 'ADMIN', 'MANAGER']));
 
+router.get('/analytics', corporateController.getCorporateAnalytics);
 router.get('/dashboard/stats', corporateController.getDashboardStats);
 router.get('/wallet', corporateController.getWallet);
 
 router.post('/batches', corporateController.createBatch);
 router.get('/batches', corporateController.getBatches);
+router.get('/batches/:batchId', corporateController.getBatchById);
 router.patch('/batches/:batchId', corporateController.updateBatch);
 router.delete('/batches/:batchId', corporateController.deleteBatch);
 router.post('/batches/:batchId/employees', corporateController.addEmployeeToBatch);

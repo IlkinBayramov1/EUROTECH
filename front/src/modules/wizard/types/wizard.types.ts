@@ -64,6 +64,7 @@ export interface WizardFormData {
   applicants: ApplicantRow[];
 
   // Step 4: Appointment
+  providerId?: string;
   visaCenter: string;
   appointmentDate: string;
   appointmentTime: string;

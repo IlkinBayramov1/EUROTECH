@@ -7,7 +7,8 @@ async function getDashboardMetrics(req, res, next) {
     const metrics = await adminService.getDashboardMetrics();
     return ApiResponse.success(res, { metrics });
   } catch (error) {
-    return ApiResponse.error(res, error.message, 400);
+    console.error('[AdminMetrics] Failed to load dashboard metrics:', error);
+    return ApiResponse.error(res, error.message || 'Failed to load dashboard metrics', error.statusCode || 500);
   }
 }
 
@@ -20,7 +21,12 @@ async function getDashboardAnalytics(req, res, next) {
     });
     return ApiResponse.success(res, { analytics }, 'Executive dashboard analytics retrieved');
   } catch (error) {
-    return ApiResponse.error(res, error.message, error.statusCode || 400);
+    console.error('[AdminAnalytics] Failed to compute executive analytics:', error);
+    return ApiResponse.error(
+      res,
+      error.message || 'Failed to compute executive analytics',
+      error.statusCode || 500
+    );
   }
 }
 
@@ -224,6 +230,21 @@ async function getCronMonitorStatus(req, res, next) {
   }
 }
 
+async function globalSearch(req, res, next) {
+  try {
+    const { q = '', limit = 6 } = req.query || {};
+    const data = await adminService.globalAdminSearch({
+      user: req.user,
+      query: q,
+      limit,
+    });
+    return ApiResponse.success(res, data, 'Global search completed');
+  } catch (error) {
+    console.error('[AdminGlobalSearch] Error:', error);
+    return ApiResponse.error(res, error.message || 'Global search failed', error.statusCode || 500);
+  }
+}
+
 module.exports = {
   getDashboardMetrics,
   getDashboardAnalytics,
@@ -246,4 +267,5 @@ module.exports = {
   getUserWallets,
   adjustUserWallet,
   getCronMonitorStatus,
+  globalSearch,
 };

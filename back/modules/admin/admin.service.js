@@ -4,6 +4,17 @@ const paymentService = require('../payment/payment.service');
 const walletService = require('../payment/wallet.service');
 const pricingConfigService = require('../service/pricingConfig.service');
 const adminAnalyticsService = require('./adminAnalytics.service');
+const adminSearchService = require('./adminSearch.service');
+const { APPLICANT_ORDER_BY, sortDossierApplicants } = require('../../utils/applicantOrder.util');
+const {
+  normalizeSearchQuery,
+  buildApplicantSearchWhere,
+  doesApplicantMatchQuery,
+} = require('../../utils/search.util');
+
+async function globalAdminSearch(params = {}) {
+  return adminSearchService.globalAdminSearch(params);
+}
 
 async function getDashboardMetrics() {
   return adminAnalyticsService.getAccurateSummaryMetrics();
@@ -19,18 +30,52 @@ async function getAllDossiers({ status, portalType, search, page = 1, limit = 10
   const where = {};
   if (status && status !== 'ALL') where.status = status;
   if (portalType && portalType !== 'ALL') where.portalType = portalType;
-  if (search) {
+  const { q: normalizedSearch, compact: compactSearch } = normalizeSearchQuery(search);
+  if (normalizedSearch) {
+    const applicantSearchWhere = buildApplicantSearchWhere(normalizedSearch);
+    const codeVariants = (field) =>
+      compactSearch && compactSearch !== normalizedSearch
+        ? [{ [field]: { contains: normalizedSearch } }, { [field]: { contains: compactSearch } }]
+        : [{ [field]: { contains: normalizedSearch } }];
+
     where.OR = [
-      { dossierNumber: { contains: search } },
-      { user: { fullName: { contains: search } } },
-      { user: { email: { contains: search } } },
-      { country: { nameEn: { contains: search } } },
-      { country: { nameAz: { contains: search } } },
-      { country: { code: { contains: search } } },
+      ...codeVariants('dossierNumber'),
+      ...codeVariants('appliedPromoCode'),
+      { user: { fullName: { contains: normalizedSearch } } },
+      { user: { email: { contains: normalizedSearch } } },
+      { user: { phone: { contains: normalizedSearch } } },
+      { user: { username: { contains: normalizedSearch } } },
+      { user: { companyName: { contains: normalizedSearch } } },
+      { groupBatch: { name: { contains: normalizedSearch } } },
+      ...(compactSearch && compactSearch !== normalizedSearch
+        ? [
+            { groupBatch: { code: { contains: normalizedSearch } } },
+            { groupBatch: { code: { contains: compactSearch } } },
+          ]
+        : [{ groupBatch: { code: { contains: normalizedSearch } } }]),
+      { country: { nameEn: { contains: normalizedSearch } } },
+      { country: { nameAz: { contains: normalizedSearch } } },
+      { country: { code: { contains: normalizedSearch } } },
+      { visaCategory: { nameEn: { contains: normalizedSearch } } },
+      { visaCategory: { nameAz: { contains: normalizedSearch } } },
+      { visaType: { nameEn: { contains: normalizedSearch } } },
+      { visaType: { nameAz: { contains: normalizedSearch } } },
+      { visaPurpose: { nameEn: { contains: normalizedSearch } } },
+      { visaPurpose: { nameAz: { contains: normalizedSearch } } },
+      { appointments: { some: { bookingCode: { contains: compactSearch || normalizedSearch } } } },
+      { applicants: { some: applicantSearchWhere } },
+      { groupBatch: { dossiers: { some: { applicants: { some: applicantSearchWhere } } } } },
     ];
   }
 
-  const [total, dossiers] = await Promise.all([
+  const applicantInclude = {
+    orderBy: APPLICANT_ORDER_BY,
+    include: {
+      _count: { select: { documents: true } },
+    },
+  };
+
+  const [total, rawDossiers] = await Promise.all([
     prisma.dossier.count({ where }),
     prisma.dossier.findMany({
       where,
@@ -40,14 +85,79 @@ async function getAllDossiers({ status, portalType, search, page = 1, limit = 10
         visaCategory: true,
         visaType: true,
         visaPurpose: true,
-        applicants: true,
-        groupBatch: true,
+        applicants: applicantInclude,
+        appointments: {
+          include: { timeSlot: true },
+          orderBy: { createdAt: 'desc' },
+          take: 2,
+        },
+        groupBatch: {
+          include: {
+            dossiers: {
+              select: {
+                id: true,
+                dossierNumber: true,
+                applicants: applicantInclude,
+              },
+            },
+          },
+        },
       },
       orderBy: { createdAt: 'desc' },
       skip,
       take: Number(limit),
     }),
   ]);
+
+  const dossiers = rawDossiers.map((d) => {
+    // Aggregate applicants across the dossier and any sibling dossiers belonging to the same GroupBatch
+    const seenIds = new Set();
+    const mergedApplicants = [];
+    for (const app of d.applicants || []) {
+      if (app?.id && !seenIds.has(app.id)) {
+        seenIds.add(app.id);
+        mergedApplicants.push(app);
+      }
+    }
+    if (d.groupBatch && Array.isArray(d.groupBatch.dossiers)) {
+      for (const sibling of d.groupBatch.dossiers) {
+        if (!sibling || sibling.id === d.id) continue;
+        for (const app of sibling.applicants || []) {
+          if (app?.id && !seenIds.has(app.id)) {
+            seenIds.add(app.id);
+            mergedApplicants.push(app);
+          }
+        }
+      }
+    }
+
+    const cleanGroupBatch = d.groupBatch
+      ? {
+          id: d.groupBatch.id,
+          code: d.groupBatch.code,
+          name: d.groupBatch.name,
+          destination: d.groupBatch.destination,
+          travelDate: d.groupBatch.travelDate,
+          projectReason: d.groupBatch.projectReason,
+          status: d.groupBatch.status,
+          packageTier: d.groupBatch.packageTier,
+        }
+      : null;
+
+    const sortedApplicants = sortDossierApplicants(mergedApplicants, d.user);
+    const matchedApplicantIds = normalizedSearch
+      ? sortedApplicants
+          .filter((app) => doesApplicantMatchQuery(app, normalizedSearch))
+          .map((app) => app.id)
+      : [];
+
+    return {
+      ...d,
+      groupBatch: cleanGroupBatch,
+      applicants: sortedApplicants,
+      matchedApplicantIds,
+    };
+  });
 
   return {
     total,
@@ -246,11 +356,13 @@ async function getAuditLogs({ page = 1, limit = 20, action, search } = {}) {
   if (action && action !== 'ALL') {
     where.action = action;
   }
-  if (search) {
+  if (search && String(search).trim()) {
+    const q = String(search).trim();
     where.OR = [
-      { action: { contains: search } },
-      { user: { fullName: { contains: search } } },
-      { user: { email: { contains: search } } },
+      { action: { contains: q } },
+      { ipAddress: { contains: q } },
+      { user: { fullName: { contains: q } } },
+      { user: { email: { contains: q } } },
     ];
   }
 
@@ -591,4 +703,5 @@ module.exports = {
   getUserWallets,
   adjustUserWallet,
   getCronMonitorStatus,
+  globalAdminSearch,
 };

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   promoService,
   type PromoCodeItem,
@@ -11,6 +12,7 @@ import {
 } from '@/shared/api/services/promo.service';
 import { vcmsApi } from '@/modules/admin/api/vcmsApi';
 import { useToast } from '@/shared/context/ToastContext';
+import PromoExportModal from './components/PromoExportModal';
 import './AdminPromoCodesPage.css';
 
 interface CountryOption {
@@ -64,10 +66,19 @@ export default function AdminPromoCodesPage() {
   const [analytics, setAnalytics] = useState<PromoAnalyticsSummary | null>(null);
   const [countries, setCountries] = useState<CountryOption[]>([]);
 
+  const [searchParams] = useSearchParams();
+  const urlSearch = searchParams.get('search') || '';
+
   // Filters
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(urlSearch);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [portalFilter, setPortalFilter] = useState<string>('ALL');
+
+  useEffect(() => {
+    if (urlSearch) {
+      setSearch(urlSearch);
+    }
+  }, [urlSearch]);
 
   // Create/Edit modal
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -97,6 +108,10 @@ export default function AdminPromoCodesPage() {
   const [redemptionsModalPromo, setRedemptionsModalPromo] = useState<{ id: string; code: string } | null>(null);
   const [redemptionsList, setRedemptionsList] = useState<PromoRedemptionItem[]>([]);
   const [loadingRedemptions, setLoadingRedemptions] = useState(false);
+
+  // Custom Export Modal
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [exportInitialPromoId, setExportInitialPromoId] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -322,13 +337,30 @@ export default function AdminPromoCodesPage() {
             Issue, monitor, and audit promotional discount codes across Individual, Tour Operator, and Corporate portal checkouts.
           </p>
         </div>
-        <button className="promo-btn-primary" onClick={openCreateModal}>
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.5">
-            <line x1="12" y1="5" x2="12" y2="19" />
-            <line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-          Create Promo Code
-        </button>
+        <div className="promo-header-actions">
+          <button
+            type="button"
+            className="promo-btn-secondary"
+            onClick={() => {
+              setExportInitialPromoId(null);
+              setIsExportModalOpen(true);
+            }}
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            Export Reports
+          </button>
+          <button className="promo-btn-primary" onClick={openCreateModal}>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+            Create Promo Code
+          </button>
+        </div>
       </div>
 
       {/* Policy Notice */}
@@ -815,13 +847,27 @@ export default function AdminPromoCodesPage() {
                 <h2>Redemption Audit Log — {redemptionsModalPromo.code}</h2>
                 <p>Complete financial ledger of reservations, confirmed applications, and released holds.</p>
               </div>
-              <button
-                type="button"
-                className="promo-modal-close"
-                onClick={() => setRedemptionsModalPromo(null)}
-              >
-                &times;
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <button
+                  type="button"
+                  className="promo-btn-secondary"
+                  onClick={() => {
+                    const targetId = redemptionsModalPromo.id;
+                    setRedemptionsModalPromo(null);
+                    setExportInitialPromoId(targetId);
+                    setIsExportModalOpen(true);
+                  }}
+                >
+                  Export This Code
+                </button>
+                <button
+                  type="button"
+                  className="promo-modal-close"
+                  onClick={() => setRedemptionsModalPromo(null)}
+                >
+                  &times;
+                </button>
+              </div>
             </div>
 
             <div className="promo-audit-body">
@@ -886,6 +932,17 @@ export default function AdminPromoCodesPage() {
           </div>
         </div>
       )}
+
+      {/* Custom Report Export Modal */}
+      <PromoExportModal
+        isOpen={isExportModalOpen}
+        promoCodes={promoCodes}
+        initialPromoId={exportInitialPromoId}
+        onClose={() => {
+          setIsExportModalOpen(false);
+          setExportInitialPromoId(null);
+        }}
+      />
     </div>
   );
 }

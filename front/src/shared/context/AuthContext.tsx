@@ -197,7 +197,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (res.data?.user) {
         const freshUser = res.data.user;
         setUser(freshUser);
+        setRole(freshUser.role);
         storage.setUser(freshUser);
+        storage.setRole(freshUser.role);
       }
     } catch (err) {
       console.warn('Failed to refresh user profile:', err);

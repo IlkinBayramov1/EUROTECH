@@ -6,6 +6,7 @@ const notificationService = require('../notification/notification.service');
 const { encryptAES256GCM, hashHMACSHA256 } = require('../../utils/crypto.util');
 const { generateUniqueUsername } = require('../../utils/username.util');
 const { generateSecureToken, hashToken: sha256HashToken } = require('../../utils/token.util');
+const { resolveEffectiveAdminPermissions } = require('../../utils/adminPermissions.util');
 
 function generateOtp() {
   const code = Math.floor(100000 + Math.random() * 900000).toString();
@@ -38,8 +39,13 @@ async function createSession(userId, ip = '127.0.0.1', userAgent = 'Unknown') {
     },
   });
 
+  const { passwordHash: _ignoredHash, ...safeUser } = user;
+
   return {
-    user,
+    user: {
+      ...safeUser,
+      adminPermissions: resolveEffectiveAdminPermissions(user.role, user.adminPermissionsJson),
+    },
     accessToken,
     refreshToken: rawRefreshToken,
     sessionId: session.id,

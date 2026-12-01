@@ -8,6 +8,12 @@ interface TrendAreaChartProps {
   data: TimeSeriesPoint[];
   mode: TrendChartMode;
   eurToAznRate?: number;
+  currencyLabel?: string;
+  currencyLegend?: string;
+  countLabel?: string;
+  countUnit?: string;
+  countLegend?: string;
+  primaryColor?: string;
 }
 
 function getNiceCeiling(maxVal: number): number {
@@ -34,7 +40,17 @@ function formatAxisVal(val: number, isCurrency: boolean): string {
   return isCurrency ? `€${Math.round(val)}` : String(Math.round(val));
 }
 
-export default function TrendAreaChart({ data, mode, eurToAznRate = 1.85 }: TrendAreaChartProps) {
+export default function TrendAreaChart({
+  data,
+  mode,
+  eurToAznRate = 1.85,
+  currencyLabel = 'Net Revenue',
+  currencyLegend = 'Net Settled Revenue (EUR)',
+  countLabel = 'Applications',
+  countUnit = 'dossiers',
+  countLegend = 'New Applications (Count)',
+  primaryColor = '#2563EB',
+}: TrendAreaChartProps) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const width = 760;
@@ -120,8 +136,8 @@ export default function TrendAreaChart({ data, mode, eurToAznRate = 1.85 }: Tren
       >
         <defs>
           <linearGradient id="eurotechRevGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#2563EB" stopOpacity="0.26" />
-            <stop offset="100%" stopColor="#2563EB" stopOpacity="0.01" />
+            <stop offset="0%" stopColor={primaryColor} stopOpacity="0.26" />
+            <stop offset="100%" stopColor={primaryColor} stopOpacity="0.01" />
           </linearGradient>
           <linearGradient id="eurotechAppGrad" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor="#059669" stopOpacity="0.24" />
@@ -185,14 +201,14 @@ export default function TrendAreaChart({ data, mode, eurToAznRate = 1.85 }: Tren
             );
           })}
 
-        {/* Revenue Area + Line */}
+        {/* Revenue / Spend / Commission Area + Line */}
         {(mode === 'revenue' || mode === 'dual') && (
           <>
             <path d={revAreaPath} fill="url(#eurotechRevGrad)" />
             <path
               d={revPath}
               fill="none"
-              stroke="#2563EB"
+              stroke={primaryColor}
               strokeWidth="2.5"
               strokeLinejoin="round"
               strokeLinecap="round"
@@ -232,7 +248,7 @@ export default function TrendAreaChart({ data, mode, eurToAznRate = 1.85 }: Tren
                 cx={activePt.x}
                 cy={activePt.revY}
                 r="5"
-                fill="#2563EB"
+                fill={primaryColor}
                 stroke="#FFFFFF"
                 strokeWidth="2.5"
               />
@@ -297,16 +313,16 @@ export default function TrendAreaChart({ data, mode, eurToAznRate = 1.85 }: Tren
         >
           <div className="tooltip-title">{activePt.label} ({activePt.key})</div>
           <div className="tooltip-grid">
-            <span className="tt-label">Net Revenue:</span>
-            <strong className="tt-val tt-blue">
+            <span className="tt-label">{currencyLabel}:</span>
+            <strong className="tt-val tt-blue" style={{ color: primaryColor }}>
               €{activePt.revenueEur.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </strong>
             <span className="tt-label">AZN Equiv.:</span>
             <span className="tt-val">
               {(activePt.revenueAzn ?? activePt.revenueEur * eurToAznRate).toFixed(2)} AZN
             </span>
-            <span className="tt-label">Applications:</span>
-            <strong className="tt-val tt-emerald">{activePt.applications} dossiers</strong>
+            <span className="tt-label">{countLabel}:</span>
+            <strong className="tt-val tt-emerald">{activePt.applications} {countUnit}</strong>
             <span className="tt-label">Travelers (Pax):</span>
             <span className="tt-val">{activePt.applicants}</span>
             <span className="tt-label">Approved:</span>
@@ -319,14 +335,14 @@ export default function TrendAreaChart({ data, mode, eurToAznRate = 1.85 }: Tren
       <div className="chart-inline-legend">
         {(mode === 'revenue' || mode === 'dual') && (
           <span className="legend-pill">
-            <i className="legend-dot" style={{ background: '#2563EB' }} />
-            Net Settled Revenue (EUR)
+            <i className="legend-dot" style={{ background: primaryColor }} />
+            {currencyLegend}
           </span>
         )}
         {(mode === 'applications' || mode === 'dual') && (
           <span className="legend-pill">
             <i className="legend-dot" style={{ background: '#059669' }} />
-            New Applications (Count)
+            {countLegend}
           </span>
         )}
       </div>

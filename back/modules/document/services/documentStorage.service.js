@@ -4,6 +4,7 @@ const prisma = require('../../../config/db');
 const env = require('../../../config/env');
 const notificationService = require('../../notification/notification.service');
 const { inspectMagicBytes } = require('../../../middlewares/upload.middleware');
+const { APPLICANT_ORDER_BY, getPrimaryApplicant } = require('../../../utils/applicantOrder.util');
 
 function parseBool(val, defaultVal = false) {
   if (val === undefined || val === null) return defaultVal;
@@ -21,14 +22,43 @@ async function uploadDocument({
   requiredDocumentType,
   purposeDocumentConfigId,
   globalDocumentCode,
+  additionalDocumentRequestId,
   isMandatory,
   isSharedWithFamily,
   file,
 }) {
+  let resolvedDossierId = dossierId || null;
   let resolvedApplicantId = applicantId;
   let resolvedPurposeDocConfigId = purposeDocumentConfigId || null;
   let resolvedGlobalDocCode = globalDocumentCode || null;
   let resolvedDocType = requiredDocumentType || globalDocumentCode || 'DOCUMENT';
+  let matchedAdditionalRequest = null;
+
+  if (additionalDocumentRequestId) {
+    matchedAdditionalRequest = await prisma.additionalDocumentRequest.findUnique({
+      where: { id: additionalDocumentRequestId },
+    });
+    if (!matchedAdditionalRequest) {
+      const error = new Error('Additional document request not found.');
+      error.statusCode = 404;
+      throw error;
+    }
+    if (matchedAdditionalRequest.status === 'CANCELLED') {
+      const error = new Error('This additional document request has been cancelled.');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (resolvedDossierId && matchedAdditionalRequest.dossierId !== resolvedDossierId) {
+      const error = new Error('Additional document request does not belong to this dossier.');
+      error.statusCode = 400;
+      throw error;
+    }
+    resolvedDossierId = matchedAdditionalRequest.dossierId;
+    resolvedApplicantId = matchedAdditionalRequest.applicantId;
+    resolvedDocType = matchedAdditionalRequest.documentCode;
+    resolvedGlobalDocCode = matchedAdditionalRequest.documentCode;
+    resolvedPurposeDocConfigId = null;
+  }
 
   if (resolvedPurposeDocConfigId && !resolvedGlobalDocCode) {
     const pCfg = await prisma.purposeDocumentConfig.findUnique({
@@ -42,18 +72,32 @@ async function uploadDocument({
       }
     }
   }
-  if (dossierId) {
-    const dossier = await prisma.dossier.findUnique({ where: { id: dossierId } });
+  if (resolvedDossierId) {
+    const dossier = await prisma.dossier.findUnique({
+      where: { id: resolvedDossierId },
+      include: {
+        user: { select: { id: true, fullName: true, email: true, passportNumber: true } },
+        applicants: { orderBy: APPLICANT_ORDER_BY },
+      },
+    });
     if (!dossier) {
       throw new Error('Dossier not found');
     }
     if (!resolvedApplicantId || ['primary', 'app-1', 'primary-applicant'].includes(resolvedApplicantId)) {
-      const pApp = await prisma.applicant.findFirst({
-        where: { dossierId },
-        orderBy: { id: 'asc' },
-      });
+      const pApp = getPrimaryApplicant(dossier.applicants || [], dossier.user);
       if (pApp) resolvedApplicantId = pApp.id;
     }
+  }
+
+  if (!matchedAdditionalRequest && resolvedDossierId && resolvedApplicantId && String(resolvedDocType || '').startsWith('EXTRA_')) {
+    matchedAdditionalRequest = await prisma.additionalDocumentRequest.findFirst({
+      where: {
+        dossierId: resolvedDossierId,
+        applicantId: resolvedApplicantId,
+        documentCode: resolvedDocType,
+        status: { not: 'CANCELLED' },
+      },
+    });
   }
 
   // Validate magic bytes to prevent forged file extensions
@@ -69,15 +113,21 @@ async function uploadDocument({
     }
   }
 
-  const mandatoryFlag = parseBool(isMandatory, true);
-  const sharedFlag = parseBool(isSharedWithFamily, false);
+  const mandatoryFlag = matchedAdditionalRequest
+    ? Boolean(matchedAdditionalRequest.isMandatory)
+    : parseBool(isMandatory, true);
+  const sharedFlag = matchedAdditionalRequest ? false : parseBool(isSharedWithFamily, false);
 
   // Check if an existing document for this applicant and requiredDocumentType already exists (unless type is OTHER)
   let existingDoc = null;
-  if (resolvedDocType !== 'OTHER' && (dossierId || corporateEmployeeId)) {
+  if (matchedAdditionalRequest?.uploadedDocumentId) {
+    existingDoc = await prisma.applicantDocument.findUnique({
+      where: { id: matchedAdditionalRequest.uploadedDocumentId },
+    });
+  } else if (resolvedDocType !== 'OTHER' && (resolvedDossierId || corporateEmployeeId)) {
     existingDoc = await prisma.applicantDocument.findFirst({
       where: {
-        dossierId: dossierId || undefined,
+        dossierId: resolvedDossierId || undefined,
         applicantId: resolvedApplicantId || undefined,
         corporateEmployeeId: corporateEmployeeId || undefined,
         ...(resolvedPurposeDocConfigId
@@ -108,7 +158,7 @@ async function uploadDocument({
   } else {
     document = await prisma.applicantDocument.create({
       data: {
-        dossierId: dossierId || null,
+        dossierId: resolvedDossierId || null,
         applicantId: resolvedApplicantId || null,
         corporateEmployeeId: corporateEmployeeId || null,
         purposeDocumentConfigId: resolvedPurposeDocConfigId,
@@ -125,9 +175,36 @@ async function uploadDocument({
     });
   }
 
-  if (dossierId) {
+  if (matchedAdditionalRequest) {
+    const syncedReq = await prisma.additionalDocumentRequest.update({
+      where: { id: matchedAdditionalRequest.id },
+      data: {
+        uploadedDocumentId: document.id,
+        status: 'UPLOADED',
+      },
+    });
+    document.additionalDocumentRequest = syncedReq;
+
+    try {
+      await prisma.auditLog.create({
+        data: {
+          action: 'ADDITIONAL_DOCUMENT_UPLOADED',
+          details: {
+            dossierId: resolvedDossierId,
+            applicantId: resolvedApplicantId,
+            requestId: matchedAdditionalRequest.id,
+            documentId: document.id,
+            title: matchedAdditionalRequest.title,
+            fileName: document.fileName,
+          },
+        },
+      });
+    } catch (_) {}
+  }
+
+  if (resolvedDossierId) {
     await prisma.dossier.update({
-      where: { id: dossierId },
+      where: { id: resolvedDossierId },
       data: { currentStep: 5 },
     });
   }
@@ -167,9 +244,45 @@ async function reviewDocument(docIdOrPayload, maybeStatus, maybeNotes, maybeUser
     },
   });
 
-  const allVerified = document.dossier.documents.every((doc) => doc.status === 'VERIFIED');
+  // Sync linked AdditionalDocumentRequest if this document fulfills one
+  try {
+    const linkedRequest = await prisma.additionalDocumentRequest.findFirst({
+      where: { uploadedDocumentId: document.id },
+    });
+    if (linkedRequest && linkedRequest.status !== 'CANCELLED') {
+      const syncedReqStatus =
+        status === 'VERIFIED'
+          ? 'VERIFIED'
+          : status === 'NEEDS_CORRECTION'
+            ? 'NEEDS_CORRECTION'
+            : status === 'REJECTED'
+              ? 'REJECTED'
+              : 'UPLOADED';
+      const updatedReq = await prisma.additionalDocumentRequest.update({
+        where: { id: linkedRequest.id },
+        data: {
+          status: syncedReqStatus,
+          adminNotes: operatorNotes || null,
+        },
+      });
+      document.additionalDocumentRequest = updatedReq;
+    }
+  } catch (syncErr) {
+    console.warn('AdditionalDocumentRequest sync warning in reviewDocument:', syncErr?.message || syncErr);
+  }
 
-  if (allVerified) {
+  const allVerified = document.dossier.documents.every((doc) => doc.status === 'VERIFIED');
+  const openMandatoryAdditionalCount = document.dossierId
+    ? await prisma.additionalDocumentRequest.count({
+        where: {
+          dossierId: document.dossierId,
+          isMandatory: true,
+          status: { in: ['REQUESTED', 'NEEDS_CORRECTION', 'REJECTED'] },
+        },
+      })
+    : 0;
+
+  if (allVerified && openMandatoryAdditionalCount === 0) {
     await prisma.dossier.update({
       where: { id: document.dossierId },
       data: { status: 'UNDER_REVIEW' },
@@ -266,6 +379,19 @@ async function deleteDocument(documentId, currentUser) {
   } catch (err) {
     console.warn('Physical file deletion warning:', err.message);
   }
+
+  try {
+    await prisma.additionalDocumentRequest.updateMany({
+      where: {
+        uploadedDocumentId: documentId,
+        status: { not: 'CANCELLED' },
+      },
+      data: {
+        uploadedDocumentId: null,
+        status: 'REQUESTED',
+      },
+    });
+  } catch (_) {}
 
   await prisma.applicantDocument.delete({
     where: { id: documentId },

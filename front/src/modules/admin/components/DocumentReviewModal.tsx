@@ -10,6 +10,7 @@ import './DocumentReviewModal.css';
 interface DocumentReviewModalProps {
   document: AdminApplicantDocument;
   dossierId: string;
+  applicantLabel?: string;
   isOpen: boolean;
   onClose: () => void;
   onSuccess: () => void;
@@ -18,6 +19,7 @@ interface DocumentReviewModalProps {
 export default function DocumentReviewModal({
   document,
   dossierId,
+  applicantLabel,
   isOpen,
   onClose,
   onSuccess,
@@ -151,13 +153,53 @@ export default function DocumentReviewModal({
     return typeStr.replace(/_/g, ' ');
   };
 
+  const resolvedOwnerLabel =
+    applicantLabel ||
+    (document.applicant
+      ? `${document.applicant.firstName || ''} ${document.applicant.lastName || ''}`.trim()
+      : '');
+
   return (
     <div className="doc-modal-overlay" onClick={onClose}>
       <div className="doc-modal-container" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div className="doc-modal-header">
           <div className="doc-header-info">
-            <span className="doc-type-badge">{formatDocType(document.requiredDocumentType)}</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span className="doc-type-badge">
+                {document.additionalDocumentRequest?.title || formatDocType(document.requiredDocumentType)}
+              </span>
+              {document.additionalDocumentRequest && (
+                <span
+                  style={{
+                    fontSize: '0.72rem',
+                    fontWeight: 700,
+                    padding: '3px 9px',
+                    borderRadius: 999,
+                    background: '#FEF3C7',
+                    color: '#92400E',
+                    border: '1px solid #FCD34D',
+                  }}
+                >
+                  Additional Request
+                </span>
+              )}
+              {resolvedOwnerLabel && (
+                <span
+                  style={{
+                    fontSize: '0.74rem',
+                    fontWeight: 700,
+                    padding: '3px 9px',
+                    borderRadius: 999,
+                    background: '#F1F5F9',
+                    color: '#334155',
+                    border: '1px solid #CBD5E1',
+                  }}
+                >
+                  Applicant: {resolvedOwnerLabel}
+                </span>
+              )}
+            </div>
             <h3 title={document.fileName}>{document.fileName}</h3>
           </div>
           <button className="doc-modal-close-btn" onClick={onClose}>×</button>

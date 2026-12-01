@@ -2,9 +2,19 @@ const prisma = require('../../config/db');
 const { DEFAULT_EUR_TO_AZN_RATE, convertEurToAzn, convertToEur } = require('../../config/constants');
 const { getAgentCommissionRate, calculatePortalFees } = require('../../utils/finance.util');
 const { getPricingCatalog } = require('../service/pricingConfig.service');
+const { lockDossierPackageSnapshotInTx } = require('../service/packageSnapshot.util');
 const promoService = require('../promo/promo.service');
 
 async function getEurToAznRate(tx = prisma) {
+  try {
+    const catalog = await getPricingCatalog(tx);
+    const catalogRate = Number(catalog?.baseFees?.eurToAznRate || catalog?.exchangeRate);
+    if (Number.isFinite(catalogRate) && catalogRate > 0) {
+      return catalogRate;
+    }
+  } catch {
+    // Fallback to legacy EUR_TO_AZN_RATE setting below
+  }
   try {
     const setting = await tx.systemSetting.findUnique({ where: { key: 'EUR_TO_AZN_RATE' } });
     return Number(setting?.value || DEFAULT_EUR_TO_AZN_RATE) || 1.85;
@@ -171,12 +181,46 @@ async function ensureGroupBatchPrimaryDossierInTx(tx, batch, catalog = null, { s
       data: {
         countryId: country.id,
         code: 'SCHENGEN_TOURIST',
-        nameAz: 'Şengen Turist',
+        nameAz: 'Sengen Turist',
         nameEn: 'Schengen Tourist',
         nameRu: 'Schengen Tourist',
       },
     });
   }
+
+  const targetStay = String(batch.duration || 'short').toLowerCase() === 'long' ? 'LONG' : 'SHORT';
+  const resolvedVisaType =
+    (await tx.visaType.findFirst({
+      where: { countryId: country.id, stayCategory: targetStay, status: 'ACTIVE' },
+      orderBy: { displayOrder: 'asc' },
+    })) ||
+    (await tx.visaType.findFirst({
+      where: { countryId: country.id, status: 'ACTIVE' },
+      orderBy: { displayOrder: 'asc' },
+    }));
+
+  let resolvedVisaPurpose = null;
+  if (resolvedVisaType) {
+    const reasonStr = String(batch.projectReason || 'Tourism').trim();
+    resolvedVisaPurpose =
+      (await tx.visaPurpose.findFirst({
+        where: {
+          visaTypeId: resolvedVisaType.id,
+          status: 'ACTIVE',
+          OR: [{ nameEn: { contains: reasonStr } }, { nameAz: { contains: reasonStr } }],
+        },
+        orderBy: { displayOrder: 'asc' },
+      })) ||
+      (await tx.visaPurpose.findFirst({
+        where: { visaTypeId: resolvedVisaType.id, status: 'ACTIVE' },
+        orderBy: { displayOrder: 'asc' },
+      }));
+  }
+
+  const latestVersion = await tx.configurationVersion.findFirst({
+    where: { countryId: country.id, status: 'ACTIVE' },
+    orderBy: { versionNumber: 'desc' },
+  });
 
   const resolvedCatalog = catalog || (await getPricingCatalog(tx));
   const fees = calculatePortalFees({
@@ -200,6 +244,9 @@ async function ensureGroupBatchPrimaryDossierInTx(tx, batch, catalog = null, { s
       groupBatchId: batch.id,
       countryId: country.id,
       visaCategoryId: category.id,
+      visaTypeId: resolvedVisaType?.id || null,
+      visaPurposeId: resolvedVisaPurpose?.id || null,
+      configurationVersionId: latestVersion?.id || null,
       status: isAlreadyPaid ? 'UNDER_REVIEW' : 'RECEIVED',
       currentStep: isAlreadyPaid ? 6 : 1,
       governmentFee: fees.govFeePerPax,
@@ -208,7 +255,7 @@ async function ensureGroupBatchPrimaryDossierInTx(tx, batch, catalog = null, { s
       totalAmount: resolvedTotal,
       paymentStatus: isAlreadyPaid ? 'PAID' : 'PENDING',
     },
-    include: { applicants: true, country: true, visaCategory: true },
+    include: { applicants: true, country: true, visaCategory: true, visaType: true, visaPurpose: true },
   });
 
   if (matchingPaidTx && !matchingPaidTx.dossierId) {
@@ -559,6 +606,9 @@ async function settleDossierInTx(
       },
     },
   });
+
+  // Freeze package snapshot immutably once dossier payment is settled
+  await lockDossierPackageSnapshotInTx(tx, dossier.id);
 
   const txMeta = {
     dossierNumber: dossier.dossierNumber,

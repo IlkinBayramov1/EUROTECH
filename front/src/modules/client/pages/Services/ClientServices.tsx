@@ -33,12 +33,69 @@ interface PurchasedService {
     serviceType: string;
     price: number;
     status: string;
+    metadataJson?: Record<string, any> | null;
     createdAt?: string;
+}
+
+interface DossierOption {
+    id: string;
+    dossierNumber: string;
+    countryName: string;
+    paymentStatus: string;
 }
 
 interface CartItem {
     serviceId: string;
     applicantId: string;
+}
+
+interface PackageSnapshot {
+    id: string;
+    code?: string;
+    name: string;
+    badge?: string;
+    description: string;
+    priceEur: number;
+    priceAzn?: number;
+    exchangeRate?: number;
+    features: string[];
+    includedServiceIds: string[];
+    includedServices?: Array<{ id: string; title: string; priceEur: number }>;
+    isLocked?: boolean;
+    capturedAt?: string | null;
+    lockedAt?: string | null;
+    upgradeHistory?: Array<{
+        fromPackageId: string;
+        fromPackageName?: string;
+        fromPriceEur: number;
+        toPackageId: string;
+        toPackageName?: string;
+        toPriceEur: number;
+        upgradedAt: string;
+    }>;
+}
+
+const BUILTIN_TIER_RANK: Record<string, number> = {
+    standard: 0,
+    premium: 1,
+    vip: 2,
+};
+
+function isUpgradeEligible(currentPkg: { id: string; priceEur: number } | null, candidatePkg: PricingPackageItem): boolean {
+    if (!currentPkg || !candidatePkg || candidatePkg.isActive === false) return false;
+    const curId = String(currentPkg.id || 'standard').trim().toLowerCase();
+    const candId = String(candidatePkg.id || '').trim().toLowerCase();
+    if (!candId || curId === candId) return false;
+
+    const curPrice = Number(Number(currentPkg.priceEur || 0).toFixed(2));
+    const candPrice = Number(Number(candidatePkg.priceEur || 0).toFixed(2));
+    if (candPrice <= curPrice) return false;
+
+    const curRank = Object.prototype.hasOwnProperty.call(BUILTIN_TIER_RANK, curId) ? BUILTIN_TIER_RANK[curId] : null;
+    const candRank = Object.prototype.hasOwnProperty.call(BUILTIN_TIER_RANK, candId) ? BUILTIN_TIER_RANK[candId] : null;
+    if (curRank !== null && candRank !== null && candRank <= curRank) return false;
+
+    return true;
 }
 
 const CANONICAL_ALIASES: Record<string, string> = {
@@ -226,15 +283,21 @@ export default function ClientServices() {
     const navigate = useNavigate();
     const { showSuccess, showError } = useToast();
 
+    const [dossiers, setDossiers] = useState<DossierOption[]>([]);
     const [dossierId, setDossierId] = useState<string | null>(null);
     const [dossierNumber, setDossierNumber] = useState<string>('');
+    const [dossierPaymentStatus, setDossierPaymentStatus] = useState<string>('PENDING');
     const [applicants, setApplicants] = useState<Applicant[]>([]);
     const [selectedApplicant, setSelectedApplicant] = useState<string>('');
     const [purchasedServices, setPurchasedServices] = useState<PurchasedService[]>([]);
     const [availableServices, setAvailableServices] = useState<ServiceItem[]>(BASE_AVAILABLE_SERVICES);
     const [availablePackages, setAvailablePackages] = useState<PricingPackageItem[]>(DEFAULT_FRONTEND_CATALOG.packages);
     const [activeDossierPackage, setActiveDossierPackage] = useState<string>('standard');
+    const [packageSnapshot, setPackageSnapshot] = useState<PackageSnapshot | null>(null);
     const [updatingPkgId, setUpdatingPkgId] = useState<string | null>(null);
+    const [upgradeTargetPkg, setUpgradeTargetPkg] = useState<PricingPackageItem | null>(null);
+    const [upgradePromo, setUpgradePromo] = useState<PromoValidationResult | null>(null);
+    const [isUpgrading, setIsUpgrading] = useState(false);
     const [exchangeRate, setExchangeRate] = useState<number>(1.85);
 
     const [cart, setCart] = useState<CartItem[]>([]);
@@ -331,12 +394,23 @@ export default function ClientServices() {
             }
 
             const res = await dossierService.getMyDossiers();
-            const dossiers = res.data?.dossiers || [];
-            if (dossiers.length > 0) {
+            const fetchedDossiers = res.data?.dossiers || [];
+            setDossiers(
+                fetchedDossiers.map((d: any) => ({
+                    id: d.id,
+                    dossierNumber: d.dossierNumber || d.id.slice(0, 8),
+                    countryName: d.country?.nameEn || d.country?.code || '',
+                    paymentStatus: String(d.paymentStatus || 'PENDING').toUpperCase(),
+                }))
+            );
+
+            if (fetchedDossiers.length > 0) {
                 const activeDossierId = storage.getActiveDossierId();
-                const active = (activeDossierId && dossiers.find((d: any) => d.id === activeDossierId)) || dossiers[0];
+                const active =
+                    (activeDossierId && fetchedDossiers.find((d: any) => d.id === activeDossierId)) || fetchedDossiers[0];
                 setDossierId(active.id);
                 setDossierNumber(active.dossierNumber || '');
+                setDossierPaymentStatus(String(active.paymentStatus || 'PENDING').toUpperCase());
                 storage.setActiveDossierId(active.id);
 
                 // Active purchased services from DB
@@ -344,7 +418,15 @@ export default function ClientServices() {
                     (s: any) => s.status === 'ACTIVE'
                 );
                 setPurchasedServices(activeServices);
-                const pkgFromApplicant = active.applicants?.[0]?.formDataJson?.package || active.groupBatch?.packageTier || 'standard';
+                const snap: PackageSnapshot | null =
+                    active.packageSnapshotJson &&
+                    typeof active.packageSnapshotJson === 'object' &&
+                    active.packageSnapshotJson.id
+                        ? active.packageSnapshotJson
+                        : null;
+                setPackageSnapshot(snap);
+                const pkgFromApplicant =
+                    snap?.id || active.applicants?.[0]?.formDataJson?.package || active.groupBatch?.packageTier || 'standard';
                 setActiveDossierPackage(String(pkgFromApplicant).toLowerCase());
 
                 // Applicants
@@ -363,6 +445,8 @@ export default function ClientServices() {
             } else {
                 setDossierId(null);
                 setDossierNumber('');
+                setDossierPaymentStatus('PENDING');
+                setPackageSnapshot(null);
                 setApplicants([]);
                 setSelectedApplicant('');
                 setPurchasedServices([]);
@@ -379,18 +463,177 @@ export default function ClientServices() {
         loadDossierData();
     }, [loadDossierData]);
 
-    const handleSelectDossierPackage = async (pkg: PricingPackageItem) => {
+    const handleSwitchDossier = async (newDossierId: string) => {
+        if (!newDossierId || newDossierId === dossierId) return;
+        storage.setActiveDossierId(newDossierId);
+        setCart([]);
+        setAppliedPromo(null);
+        setUpgradeTargetPkg(null);
+        setUpgradePromo(null);
+        setIsLoading(true);
+        await loadDossierData();
+    };
+
+    // Frozen snapshot takes absolute precedence for PAID dossiers (unaffected by later Admin catalog edits)
+    const fallbackLivePkg =
+        availablePackages.find(p => String(p.id).toLowerCase() === String(activeDossierPackage).toLowerCase()) ||
+        availablePackages[0];
+
+    const currentPackageDisplay: PackageSnapshot =
+        packageSnapshot && (packageSnapshot.isLocked || dossierPaymentStatus === 'PAID')
+            ? packageSnapshot
+            : packageSnapshot
+              ? packageSnapshot
+              : {
+                    id: String(fallbackLivePkg?.id || activeDossierPackage || 'standard').toLowerCase(),
+                    code: fallbackLivePkg?.code,
+                    name: fallbackLivePkg?.name || activeDossierPackage.toUpperCase(),
+                    badge: fallbackLivePkg?.badge || '',
+                    description: fallbackLivePkg?.description || '',
+                    priceEur: Number(fallbackLivePkg?.priceEur || 0),
+                    priceAzn: Number(fallbackLivePkg?.priceAzn ?? Number(fallbackLivePkg?.priceEur || 0) * exchangeRate),
+                    exchangeRate,
+                    features: Array.isArray(fallbackLivePkg?.features) ? fallbackLivePkg.features : [],
+                    includedServiceIds: Array.isArray(fallbackLivePkg?.includedServiceIds)
+                        ? fallbackLivePkg.includedServiceIds
+                        : [],
+                    isLocked: dossierPaymentStatus === 'PAID',
+                };
+
+    const upgradeablePackages = availablePackages
+        .filter(pkg => isUpgradeEligible(currentPackageDisplay, pkg))
+        .sort((a, b) => Number(a.priceEur || 0) - Number(b.priceEur || 0));
+
+    const paxCount = Math.max(1, applicants.length);
+    const upgradeDeltaPerPaxEur = upgradeTargetPkg
+        ? Math.max(0, Number((Number(upgradeTargetPkg.priceEur || 0) - Number(currentPackageDisplay.priceEur || 0)).toFixed(2)))
+        : 0;
+    const upgradeGrossEur = Number((upgradeDeltaPerPaxEur * paxCount).toFixed(2));
+    const effectiveUpgradeEur = upgradePromo ? upgradePromo.finalAmountEur : upgradeGrossEur;
+    const effectiveUpgradeAzn = upgradePromo
+        ? upgradePromo.finalAmountAzn
+        : Number((effectiveUpgradeEur * (exchangeRate || 1.85)).toFixed(2));
+
+    const handleUpgradePackageClick = async (pkg: PricingPackageItem) => {
         if (!dossierId) return;
+        if (!isUpgradeEligible(currentPackageDisplay, pkg)) {
+            showError('Package downgrades are not allowed. You may only upgrade to a higher-tier package.');
+            return;
+        }
+
+        // Paid dossiers upgrade atomically through checkout (charging only the exact price difference)
+        if (dossierPaymentStatus === 'PAID') {
+            setUpgradePromo(null);
+            setPaymentMethod('WALLET');
+            setUpgradeTargetPkg(pkg);
+            return;
+        }
+
+        // Unpaid dossiers can upgrade directly before settlement (downgrade still blocked)
         setUpdatingPkgId(pkg.id);
         try {
             await serviceService.updateDossierPackage(dossierId, { packageId: pkg.id });
-            setActiveDossierPackage(pkg.id);
-            showSuccess(`Payment package updated to "${pkg.name}" (€${Number(pkg.priceEur).toFixed(2)} / person)!`);
+            setActiveDossierPackage(String(pkg.id).toLowerCase());
+            showSuccess(`Package upgraded to "${pkg.name}" (€${Number(pkg.priceEur).toFixed(2)} / person)!`);
             await loadDossierData();
         } catch (err: any) {
-            showError(err.response?.data?.message || err.message || 'Failed to update payment package.');
+            showError(err?.response?.data?.message || err?.data?.message || err?.message || 'Failed to upgrade package.');
         } finally {
             setUpdatingPkgId(null);
+        }
+    };
+
+    const executePackageUpgrade = async () => {
+        if (!dossierId || !upgradeTargetPkg) return;
+        const promoCodeStr = upgradePromo?.promo?.code || undefined;
+
+        setIsUpgrading(true);
+        try {
+            if (paymentMethod === 'WALLET') {
+                if (effectiveUpgradeEur > 0 && walletBalanceEur + 0.005 < effectiveUpgradeEur) {
+                    showError(
+                        `Insufficient wallet balance (€${walletBalanceEur.toFixed(2)} < €${effectiveUpgradeEur.toFixed(2)}). Please top up first or pay via Card.`
+                    );
+                    setIsUpgrading(false);
+                    return;
+                }
+
+                const res: any = await serviceService.upgradeDossierPackage(dossierId, {
+                    packageId: upgradeTargetPkg.id,
+                    paymentMethod: 'WALLET',
+                    promoCode: promoCodeStr,
+                });
+                const data = res?.data?.data || res?.data || res;
+                const paidEur = typeof data?.paidAmountEur === 'number' ? data.paidAmountEur : effectiveUpgradeEur;
+                const paidAzn = typeof data?.paidAmountAzn === 'number' ? data.paidAmountAzn : effectiveUpgradeAzn;
+
+                showSuccess(
+                    paidEur <= 0
+                        ? `Package upgraded to "${upgradeTargetPkg.name}" via promo code ${promoCodeStr} (€0.00 payable)!`
+                        : `Package upgraded to "${upgradeTargetPkg.name}"! ${paidAzn.toFixed(2)} AZN (€${paidEur.toFixed(2)}) settled from your EuroTech Wallet.`
+                );
+                setUpgradeTargetPkg(null);
+                setUpgradePromo(null);
+                await loadDossierData();
+            } else if (paymentMethod === 'BANK_SLIP') {
+                if (!slipFile) {
+                    showError('Please select and upload your bank payment slip / receipt.');
+                    setIsUpgrading(false);
+                    return;
+                }
+
+                const fd = new FormData();
+                fd.append('dossierId', dossierId);
+                fd.append('amount', effectiveUpgradeAzn.toFixed(2));
+                fd.append('currency', 'AZN');
+                fd.append('bankName', slipBankName);
+                fd.append('senderName', slipSenderName || cardHolder || 'Applicant');
+                fd.append('receiptNumber', slipReceiptNumber || `UPG-${Date.now()}`);
+                fd.append('purpose', `Package Upgrade (${currentPackageDisplay.name} -> ${upgradeTargetPkg.name})`);
+                fd.append('scope', 'ADDITIONAL_SERVICES');
+                fd.append('pendingPackageUpgrade', JSON.stringify({ targetPackageId: upgradeTargetPkg.id }));
+                if (promoCodeStr) {
+                    fd.append('promoCode', promoCodeStr);
+                }
+                fd.append('slip', slipFile);
+
+                await paymentService.submitBankSlip(fd);
+                showSuccess(`Bank slip submitted for upgrade to "${upgradeTargetPkg.name}". Your package will upgrade automatically upon Finance verification.`);
+                setUpgradeTargetPkg(null);
+                setUpgradePromo(null);
+                setSlipFile(null);
+                await loadDossierData();
+            } else {
+                const res: any = await serviceService.upgradeDossierPackage(dossierId, {
+                    packageId: upgradeTargetPkg.id,
+                    paymentMethod: 'CARD',
+                    promoCode: promoCodeStr,
+                });
+                const intent = res?.data?.data || res?.data || res;
+
+                if (!intent?.zeroDueSettled && intent?.paymentIntentId) {
+                    await paymentService.confirmPaymentMock({
+                        paymentIntentId: intent.paymentIntentId,
+                        bankReference: `UPG-CARD-${Date.now().toString().slice(-6)}`,
+                    });
+                }
+
+                const paidEur = typeof intent?.amount === 'number' ? intent.amount : effectiveUpgradeEur;
+                const paidAzn = Number((paidEur * (exchangeRate || 1.85)).toFixed(2));
+                showSuccess(
+                    paidEur <= 0
+                        ? `Package upgraded to "${upgradeTargetPkg.name}" via promo code ${promoCodeStr} (€0.00 payable)!`
+                        : `Package upgraded to "${upgradeTargetPkg.name}"! ${paidAzn.toFixed(2)} AZN (€${paidEur.toFixed(2)}) paid via Card.`
+                );
+                setUpgradeTargetPkg(null);
+                setUpgradePromo(null);
+                await loadDossierData();
+            }
+        } catch (err: any) {
+            console.error('Package upgrade error:', err);
+            showError(err?.response?.data?.message || err?.data?.message || err?.message || 'Package upgrade failed.');
+        } finally {
+            setIsUpgrading(false);
         }
     };
 
@@ -469,6 +712,17 @@ export default function ClientServices() {
         ? appliedPromo.finalAmountAzn
         : Number((effectivePayableEur * (exchangeRate || 1.85)).toFixed(2));
 
+    // Bundled package service check uses the FROZEN package snapshot (immune to subsequent Admin catalog edits)
+    const activePkgIncludedSet = new Set(
+        (currentPackageDisplay?.includedServiceIds || []).map((id: string) => normalizeServiceType(id))
+    );
+    const isBundledService = (srv: PurchasedService) => {
+        const meta = srv.metadataJson && typeof srv.metadataJson === 'object' ? srv.metadataJson : {};
+        if (meta.bundledInPackage) return true;
+        if (meta.standaloneAddon) return false;
+        return !srv.applicantId && activePkgIncludedSet.has(normalizeServiceType(srv.serviceType));
+    };
+
     const executeCheckout = async () => {
         let activeId = dossierId;
         if (!activeId) {
@@ -485,13 +739,10 @@ export default function ClientServices() {
         }
 
         const promoCodeStr = appliedPromo?.promo?.code || undefined;
-        const checkoutPayload = {
-            dossierId: activeId,
-            items: cart.map(c => ({
-                serviceType: c.serviceId,
-                applicantId: c.applicantId === 'primary-applicant' ? undefined : c.applicantId,
-            })),
-        };
+        const purchaseItems = cart.map(c => ({
+            serviceType: c.serviceId,
+            applicantId: c.applicantId === 'primary-applicant' ? undefined : c.applicantId,
+        }));
 
         setIsProcessing(true);
         try {
@@ -504,20 +755,21 @@ export default function ClientServices() {
                     return;
                 }
 
-                // 1. Attach services to dossier
-                await serviceService.checkout(checkoutPayload);
-
-                // 2. Settle remaining balance via wallet (with optional promo code)
-                await paymentService.payWithWallet({
+                // Single atomic backend transaction: validates items, applies promo, debits wallet, and activates services
+                const res: any = await serviceService.purchaseServices({
                     dossierId: activeId,
+                    paymentMethod: 'WALLET',
                     promoCode: promoCodeStr,
-                    scope: 'ADDITIONAL_SERVICES',
+                    items: purchaseItems,
                 });
+                const purchaseData = res?.data?.data || res?.data || res;
+                const paidEur = typeof purchaseData?.paidAmountEur === 'number' ? purchaseData.paidAmountEur : effectivePayableEur;
+                const paidAzn = typeof purchaseData?.paidAmountAzn === 'number' ? purchaseData.paidAmountAzn : effectivePayableAzn;
 
                 showSuccess(
-                    effectivePayableEur <= 0
-                        ? `Services activated via promo code ${promoCodeStr} (€0.00 payable)!`
-                        : `Payment of ${effectivePayableAzn.toFixed(2)} AZN (€${effectivePayableEur.toFixed(2)}) settled instantly from your EuroTech Wallet! ${cart.length} service(s) activated.`
+                    paidEur <= 0
+                        ? `Services activated${promoCodeStr ? ` via promo code ${promoCodeStr}` : ''} (€0.00 payable)!`
+                        : `Payment of ${paidAzn.toFixed(2)} AZN (€${paidEur.toFixed(2)}) settled instantly from your EuroTech Wallet! ${cart.length} service(s) activated.`
                 );
                 setCart([]);
                 setAppliedPromo(null);
@@ -530,10 +782,7 @@ export default function ClientServices() {
                     return;
                 }
 
-                // 1. Attach services first so backend validates promo against the authoritative updated balance
-                await serviceService.checkout(checkoutPayload);
-
-                // 2. Submit discounted bank slip with optional promo code
+                // Single atomic bank slip submission with pendingAddonServices (activated upon Finance approval)
                 const fd = new FormData();
                 fd.append('dossierId', activeId);
                 fd.append('amount', effectivePayableAzn.toFixed(2));
@@ -543,6 +792,7 @@ export default function ClientServices() {
                 fd.append('receiptNumber', slipReceiptNumber || `REC-${Date.now()}`);
                 fd.append('purpose', `Value-Added Services (${cart.length} items)`);
                 fd.append('scope', 'ADDITIONAL_SERVICES');
+                fd.append('pendingAddonServices', JSON.stringify(purchaseItems));
                 if (promoCodeStr) {
                     fd.append('promoCode', promoCodeStr);
                 }
@@ -550,24 +800,21 @@ export default function ClientServices() {
 
                 await paymentService.submitBankSlip(fd);
 
-                showSuccess('Bank payment slip submitted successfully! Services will be verified upon banking reconciliation.');
+                showSuccess('Bank payment slip submitted successfully! Your selected services will be activated automatically upon Finance verification.');
                 setCart([]);
                 setSlipFile(null);
                 setAppliedPromo(null);
                 setShowCheckoutModal(false);
                 await loadDossierData();
             } else {
-                // Online Card Checkout: attach services, then create & confirm PaymentIntent (supports promoCode & 100% free settlement)
-                await serviceService.checkout(checkoutPayload);
-
-                const intent = await paymentService.createPaymentIntent({
+                // Single-step atomic Online Card checkout: creates item-scoped PaymentIntent (or settles immediately if €0)
+                const res: any = await serviceService.purchaseServices({
                     dossierId: activeId,
-                    amount: effectivePayableEur,
-                    currency: 'EUR',
-                    purpose: 'ADDITIONAL_SERVICES',
-                    scope: 'ADDITIONAL_SERVICES',
+                    paymentMethod: 'CARD',
                     promoCode: promoCodeStr,
+                    items: purchaseItems,
                 });
+                const intent = res?.data?.data || res?.data || res;
 
                 if (!intent?.zeroDueSettled && intent?.paymentIntentId) {
                     await paymentService.confirmPaymentMock({
@@ -576,10 +823,13 @@ export default function ClientServices() {
                     });
                 }
 
+                const paidEur = typeof intent?.amount === 'number' ? intent.amount : effectivePayableEur;
+                const paidAzn = Number((paidEur * (exchangeRate || 1.85)).toFixed(2));
+
                 showSuccess(
-                    effectivePayableEur <= 0
-                        ? `Services activated via promo code ${promoCodeStr} (€0.00 payable)!`
-                        : `Payment of ${effectivePayableAzn.toFixed(2)} AZN (€${effectivePayableEur.toFixed(2)}) processed successfully via Card! ${cart.length} service(s) activated.`
+                    paidEur <= 0
+                        ? `Services activated${promoCodeStr ? ` via promo code ${promoCodeStr}` : ''} (€0.00 payable)!`
+                        : `Payment of ${paidAzn.toFixed(2)} AZN (€${paidEur.toFixed(2)}) processed successfully via Card! ${cart.length} service(s) activated.`
                 );
                 setCart([]);
                 setAppliedPromo(null);
@@ -588,7 +838,7 @@ export default function ClientServices() {
             }
         } catch (err: any) {
             console.error('Checkout error:', err);
-            showError(err.response?.data?.message || err.message || 'Payment processing failed.');
+            showError(err?.response?.data?.message || err?.data?.message || err?.message || 'Payment processing failed.');
         } finally {
             setIsProcessing(false);
         }
@@ -652,107 +902,310 @@ export default function ClientServices() {
                     </p>
                 </div>
                 
-                <div className="applicant-selector-box">
-                    <label htmlFor="applicant-select">Configuring Services For:</label>
-                    <div className="premium-select-wrapper compact">
-                        <select 
-                            id="applicant-select"
-                            value={selectedApplicant} 
-                            onChange={(e) => setSelectedApplicant(e.target.value)}
-                        >
-                            {applicants.map(app => (
-                                <option key={app.id} value={app.id}>{app.name}</option>
-                            ))}
-                        </select>
+                <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'stretch' }}>
+                    {dossiers.length > 1 && (
+                        <div className="applicant-selector-box">
+                            <label htmlFor="dossier-select">Active Application Dossier:</label>
+                            <div className="premium-select-wrapper compact">
+                                <select
+                                    id="dossier-select"
+                                    value={dossierId || ''}
+                                    onChange={(e) => handleSwitchDossier(e.target.value)}
+                                >
+                                    {dossiers.map(d => (
+                                        <option key={d.id} value={d.id}>
+                                            {d.dossierNumber}{d.countryName ? ` (${d.countryName})` : ''} - {d.paymentStatus}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        </div>
+                    )}
+                    <div className="applicant-selector-box">
+                        <label htmlFor="applicant-select">Configuring Services For:</label>
+                        <div className="premium-select-wrapper compact">
+                            <select 
+                                id="applicant-select"
+                                value={selectedApplicant} 
+                                onChange={(e) => setSelectedApplicant(e.target.value)}
+                            >
+                                {applicants.map(app => (
+                                    <option key={app.id} value={app.id}>{app.name}</option>
+                                ))}
+                            </select>
+                        </div>
                     </div>
                 </div>
             </div>
 
-            {/* Payment Packages (Bundles) Section */}
+            {/* Payment Packages (Upgrade-Only & Frozen Purchased Snapshot) Section */}
             <div style={{ marginBottom: '32px', background: '#FFFFFF', border: '1.5px solid #E2E8F0', borderRadius: '16px', padding: '24px', boxShadow: '0 2px 8px rgba(15, 23, 42, 0.04)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px', flexWrap: 'wrap', gap: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
                     <div>
                         <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#2563EB', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                             All-Inclusive Consular Bundles
                         </span>
                         <h2 style={{ margin: '4px 0 0 0', fontSize: '1.25rem', fontWeight: 800, color: '#0F172A' }}>
-                            Payment Packages
+                            Your Package &amp; Upgrades
                         </h2>
                     </div>
-                    <span style={{ fontSize: '0.85rem', color: '#475569', background: '#EFF6FF', padding: '6px 14px', borderRadius: '20px', fontWeight: 700 }}>
-                        Active Package: <strong style={{ color: '#1D4ED8' }}>{activeDossierPackage.toUpperCase()}</strong>
+                    <span style={{ fontSize: '0.84rem', color: '#475569', background: '#EFF6FF', padding: '6px 14px', borderRadius: '20px', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        {currentPackageDisplay.isLocked && (
+                            <svg viewBox="0 0 24 24" fill="none" stroke="#1D4ED8" strokeWidth="2.2" style={{ width: '14px', height: '14px' }}>
+                                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                            </svg>
+                        )}
+                        Current Package: <strong style={{ color: '#1D4ED8' }}>{currentPackageDisplay.name}</strong>
                     </span>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '18px' }}>
-                    {availablePackages.map((pkg) => {
-                        const isCurrent = activeDossierPackage === String(pkg.id).toLowerCase();
-                        const pEur = Number(pkg.priceEur || 0);
-                        const pAzn = Number(pkg.priceAzn ?? (pEur * exchangeRate));
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '18px', alignItems: 'stretch' }}>
+                    {/* 1. Current Active / Purchased Package Card (Strictly from Frozen Snapshot when Paid) */}
+                    {(() => {
+                        const curEur = Number(currentPackageDisplay.priceEur || 0);
+                        const curRate = Number(currentPackageDisplay.exchangeRate || exchangeRate || 1.85);
+                        const curAzn =
+                            currentPackageDisplay.priceAzn !== undefined && currentPackageDisplay.priceAzn !== null
+                                ? Number(currentPackageDisplay.priceAzn)
+                                : Number((curEur * curRate).toFixed(2));
+                        const lockedDateLabel = currentPackageDisplay.lockedAt
+                            ? new Date(currentPackageDisplay.lockedAt).toLocaleDateString()
+                            : null;
+
                         return (
                             <div
-                                key={pkg.id}
                                 style={{
-                                    border: isCurrent ? '2px solid #2563EB' : '1.5px solid #E2E8F0',
-                                    background: isCurrent ? '#EFF6FF' : '#F8FAFC',
+                                    border: '2px solid #2563EB',
+                                    background: 'linear-gradient(180deg, #EFF6FF 0%, #F8FAFC 100%)',
                                     borderRadius: '14px',
                                     padding: '20px',
                                     display: 'flex',
                                     flexDirection: 'column',
                                     justifyContent: 'space-between',
-                                    position: 'relative',
                                 }}
                             >
                                 <div>
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                                        <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 800, color: '#0F172A' }}>{pkg.name}</h3>
-                                        {pkg.badge && (
-                                            <span style={{ fontSize: '0.72rem', fontWeight: 800, background: isCurrent ? '#2563EB' : '#E2E8F0', color: isCurrent ? '#FFFFFF' : '#334155', padding: '3px 9px', borderRadius: '10px' }}>
-                                                {pkg.badge}
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '10px', flexWrap: 'wrap' }}>
+                                        <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#1D4ED8', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                                            Your Current Package
+                                        </span>
+                                        <span
+                                            style={{
+                                                fontSize: '0.72rem',
+                                                fontWeight: 800,
+                                                background: currentPackageDisplay.isLocked ? '#DCFCE7' : '#DBEAFE',
+                                                color: currentPackageDisplay.isLocked ? '#166534' : '#1E40AF',
+                                                padding: '3px 10px',
+                                                borderRadius: '999px',
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: '4px',
+                                            }}
+                                        >
+                                            {currentPackageDisplay.isLocked ? 'Purchased & Locked' : 'Active on Dossier'}
+                                        </span>
+                                    </div>
+
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
+                                        <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: '#0F172A' }}>
+                                            {currentPackageDisplay.name}
+                                        </h3>
+                                        {currentPackageDisplay.badge && (
+                                            <span style={{ fontSize: '0.72rem', fontWeight: 800, background: '#2563EB', color: '#FFFFFF', padding: '3px 9px', borderRadius: '10px' }}>
+                                                {currentPackageDisplay.badge}
                                             </span>
                                         )}
                                     </div>
+
                                     <div style={{ fontSize: '1.45rem', fontWeight: 900, color: '#1D4ED8', marginBottom: '8px' }}>
-                                        {pEur > 0 ? `+€${pEur.toFixed(2)}` : '€0.00'}{' '}
+                                        {curEur > 0 ? `€${curEur.toFixed(2)}` : '€0.00'}{' '}
                                         <span style={{ fontSize: '0.82rem', fontWeight: 600, color: '#64748B' }}>
-                                            ({pAzn.toFixed(2)} AZN / person)
+                                            ({curAzn.toFixed(2)} AZN / person)
                                         </span>
                                     </div>
-                                    <p style={{ fontSize: '0.84rem', color: '#475569', lineHeight: 1.45, marginBottom: '12px' }}>
-                                        {pkg.description}
-                                    </p>
-                                    {Array.isArray(pkg.features) && pkg.features.length > 0 && (
-                                        <ul style={{ margin: '0 0 16px 0', paddingLeft: '18px', fontSize: '0.8rem', color: '#334155' }}>
-                                            {pkg.features.map((f, i) => (
+
+                                    {currentPackageDisplay.description && (
+                                        <p style={{ fontSize: '0.84rem', color: '#475569', lineHeight: 1.45, marginBottom: '12px' }}>
+                                            {currentPackageDisplay.description}
+                                        </p>
+                                    )}
+
+                                    {Array.isArray(currentPackageDisplay.features) && currentPackageDisplay.features.length > 0 && (
+                                        <ul style={{ margin: '0 0 14px 0', paddingLeft: '18px', fontSize: '0.8rem', color: '#334155' }}>
+                                            {currentPackageDisplay.features.map((f, i) => (
                                                 <li key={i} style={{ marginBottom: '4px' }}>{f}</li>
                                             ))}
                                         </ul>
                                     )}
+
+                                    {Array.isArray(currentPackageDisplay.includedServices) && currentPackageDisplay.includedServices.length > 0 && (
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '14px' }}>
+                                            {currentPackageDisplay.includedServices.map((inc) => (
+                                                <span
+                                                    key={inc.id}
+                                                    style={{
+                                                        fontSize: '0.72rem',
+                                                        fontWeight: 700,
+                                                        background: '#FFFFFF',
+                                                        border: '1px solid #BFDBFE',
+                                                        color: '#1E3A8A',
+                                                        padding: '3px 8px',
+                                                        borderRadius: '6px',
+                                                    }}
+                                                >
+                                                    {inc.title}
+                                                </span>
+                                            ))}
+                                        </div>
+                                    )}
                                 </div>
-                                <button
-                                    type="button"
-                                    disabled={isCurrent || updatingPkgId === pkg.id}
-                                    onClick={() => handleSelectDossierPackage(pkg)}
+
+                                <div
                                     style={{
-                                        width: '100%',
-                                        padding: '10px 14px',
+                                        padding: '10px 12px',
                                         borderRadius: '8px',
-                                        border: isCurrent ? '1.5px solid #2563EB' : 'none',
-                                        background: isCurrent ? '#DBEAFE' : '#2563EB',
-                                        color: isCurrent ? '#1E40AF' : '#FFFFFF',
+                                        background: '#DBEAFE',
+                                        border: '1px solid #93C5FD',
+                                        color: '#1E40AF',
+                                        fontSize: '0.78rem',
                                         fontWeight: 700,
-                                        cursor: isCurrent ? 'default' : 'pointer',
+                                        textAlign: 'center',
                                     }}
                                 >
-                                    {updatingPkgId === pkg.id
-                                        ? 'Updating Package...'
-                                        : isCurrent
-                                        ? '✓ Active Package on Dossier'
-                                        : `Select ${pkg.name}`}
-                                </button>
+                                    {currentPackageDisplay.isLocked
+                                        ? `Locked Package Terms${lockedDateLabel ? ` (${lockedDateLabel})` : ''}`
+                                        : 'Current Active Package'}
+                                </div>
                             </div>
                         );
-                    })}
+                    })()}
+
+                    {/* 2. Strictly Higher-Tier Upgrade Options ONLY (Downgrades Never Shown) */}
+                    {upgradeablePackages.length > 0 ? (
+                        upgradeablePackages.map((pkg) => {
+                            const pEur = Number(pkg.priceEur || 0);
+                            const pAzn = Number(pkg.priceAzn ?? (pEur * exchangeRate));
+                            const deltaPerPax = Math.max(0, Number((pEur - Number(currentPackageDisplay.priceEur || 0)).toFixed(2)));
+                            const deltaTotalEur = Number((deltaPerPax * paxCount).toFixed(2));
+                            const deltaTotalAzn = Number((deltaTotalEur * exchangeRate).toFixed(2));
+
+                            return (
+                                <div
+                                    key={pkg.id}
+                                    style={{
+                                        border: '1.5px solid #CBD5E1',
+                                        background: '#F8FAFC',
+                                        borderRadius: '14px',
+                                        padding: '20px',
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        justifyContent: 'space-between',
+                                    }}
+                                >
+                                    <div>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '8px' }}>
+                                            <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#059669', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                                                Available Upgrade
+                                            </span>
+                                            {pkg.badge && (
+                                                <span style={{ fontSize: '0.72rem', fontWeight: 800, background: '#E2E8F0', color: '#334155', padding: '3px 9px', borderRadius: '10px' }}>
+                                                    {pkg.badge}
+                                                </span>
+                                            )}
+                                        </div>
+                                        <h3 style={{ margin: '0 0 8px 0', fontSize: '1.1rem', fontWeight: 800, color: '#0F172A' }}>
+                                            {pkg.name}
+                                        </h3>
+                                        <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#0F172A', marginBottom: '4px' }}>
+                                            €{pEur.toFixed(2)}{' '}
+                                            <span style={{ fontSize: '0.8rem', fontWeight: 600, color: '#64748B' }}>
+                                                ({pAzn.toFixed(2)} AZN / person)
+                                            </span>
+                                        </div>
+                                        <div
+                                            style={{
+                                                display: 'inline-block',
+                                                fontSize: '0.78rem',
+                                                fontWeight: 700,
+                                                color: '#047857',
+                                                background: '#ECFDF5',
+                                                border: '1px solid #A7F3D0',
+                                                padding: '4px 10px',
+                                                borderRadius: '8px',
+                                                marginBottom: '12px',
+                                            }}
+                                        >
+                                            Upgrade Difference: +€{deltaPerPax.toFixed(2)} / person
+                                            {paxCount > 1 ? ` (Total: €${deltaTotalEur.toFixed(2)} / ${deltaTotalAzn.toFixed(2)} AZN)` : ''}
+                                        </div>
+                                        <p style={{ fontSize: '0.84rem', color: '#475569', lineHeight: 1.45, marginBottom: '12px' }}>
+                                            {pkg.description}
+                                        </p>
+                                        {Array.isArray(pkg.features) && pkg.features.length > 0 && (
+                                            <ul style={{ margin: '0 0 16px 0', paddingLeft: '18px', fontSize: '0.8rem', color: '#334155' }}>
+                                                {pkg.features.map((f, i) => (
+                                                    <li key={i} style={{ marginBottom: '4px' }}>{f}</li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+                                    <button
+                                        type="button"
+                                        disabled={updatingPkgId === pkg.id || isUpgrading}
+                                        onClick={() => handleUpgradePackageClick(pkg)}
+                                        style={{
+                                            width: '100%',
+                                            padding: '10px 14px',
+                                            borderRadius: '8px',
+                                            border: 'none',
+                                            background: '#0F1E36',
+                                            color: '#FFFFFF',
+                                            fontWeight: 700,
+                                            cursor: 'pointer',
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            gap: '6px',
+                                        }}
+                                    >
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" style={{ width: '15px', height: '15px' }}>
+                                            <polyline points="18 15 12 9 6 15" />
+                                        </svg>
+                                        {updatingPkgId === pkg.id
+                                            ? 'Upgrading Package...'
+                                            : dossierPaymentStatus === 'PAID'
+                                              ? `Upgrade to ${pkg.name} (+€${deltaTotalEur.toFixed(2)})`
+                                              : `Upgrade to ${pkg.name}`}
+                                    </button>
+                                </div>
+                            );
+                        })
+                    ) : (
+                        <div
+                            style={{
+                                border: '1.5px dashed #CBD5E1',
+                                background: '#F8FAFC',
+                                borderRadius: '14px',
+                                padding: '24px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                justifyContent: 'center',
+                                alignItems: 'flex-start',
+                                gap: '10px',
+                            }}
+                        >
+                            <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#059669', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                                Top Tier Reached
+                            </span>
+                            <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 800, color: '#0F172A' }}>
+                                Highest Package Tier Active
+                            </h3>
+                            <p style={{ margin: 0, fontSize: '0.86rem', color: '#475569', lineHeight: 1.55 }}>
+                                Your dossier is already enrolled in our highest-tier package. Downgrading to lower-tier packages is not available, and your purchased package terms remain permanently protected. You may still add any extra value-added services below.
+                            </p>
+                        </div>
+                    )}
                 </div>
             </div>
 
@@ -792,7 +1245,7 @@ export default function ClientServices() {
                                         {isPurchased ? (
                                             <div className="status-badge-enrolled">
                                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                                                Active on Dossier
+                                                {purchasedItem && isBundledService(purchasedItem) ? 'Included in Package' : 'Active on Dossier'}
                                             </div>
                                         ) : (
                                             <button 
@@ -815,9 +1268,17 @@ export default function ClientServices() {
                             <div className="active-services-list">
                                 {purchasedServices.map(srv => {
                                     const canonical = normalizeServiceType(srv.serviceType);
+                                    const bundled = isBundledService(srv);
+                                    const snapService = bundled
+                                        ? (currentPackageDisplay.includedServices || []).find(
+                                              s => normalizeServiceType(s.id) === canonical
+                                          )
+                                        : null;
                                     const catalogInfo = availableServices.find(s => s.id === canonical);
-                                    const title = catalogInfo?.title || srv.serviceType.replace(/_/g, ' ');
-                                    const applicantName = getApplicantDisplayName(srv.applicantId);
+                                    const title = snapService?.title || catalogInfo?.title || srv.serviceType.replace(/_/g, ' ');
+                                    const applicantName = bundled && !srv.applicantId ? 'All Applicants (Package)' : getApplicantDisplayName(srv.applicantId);
+                                    const srvPriceEur = Number(srv.price || 0);
+                                    const srvPriceAzn = Number((srvPriceEur * (exchangeRate || 1.85)).toFixed(2));
 
                                     return (
                                         <div key={srv.id} className="active-service-row">
@@ -829,16 +1290,31 @@ export default function ClientServices() {
                                                 </div>
                                             </div>
                                             <div className="srv-meta">
-                                                <span className="srv-price">{srv.price.toFixed(2)} AZN</span>
-                                                <span className="srv-badge-paid">Paid / Active</span>
-                                                <button 
-                                                    type="button"
-                                                    className="btn-text-danger"
-                                                    disabled={deletingId === srv.id}
-                                                    onClick={() => handleRemovePurchased(srv.id, title)}
-                                                >
-                                                    {deletingId === srv.id ? 'Removing...' : 'Cancel'}
-                                                </button>
+                                                {bundled ? (
+                                                    <span
+                                                        className="srv-badge-paid"
+                                                        style={{ background: '#EFF6FF', color: '#1D4ED8', border: '1px solid #BFDBFE' }}
+                                                    >
+                                                        Included in Package
+                                                    </span>
+                                                ) : (
+                                                    <>
+                                                        <span className="srv-price">
+                                                            {srvPriceAzn.toFixed(2)} AZN (€{srvPriceEur.toFixed(2)})
+                                                        </span>
+                                                        <span className="srv-badge-paid">
+                                                            {dossierPaymentStatus === 'PAID' ? 'Paid / Active' : 'Pending Payment'}
+                                                        </span>
+                                                        <button 
+                                                            type="button"
+                                                            className="btn-text-danger"
+                                                            disabled={deletingId === srv.id}
+                                                            onClick={() => handleRemovePurchased(srv.id, title)}
+                                                        >
+                                                            {deletingId === srv.id ? 'Removing...' : 'Cancel'}
+                                                        </button>
+                                                    </>
+                                                )}
                                             </div>
                                         </div>
                                     );
@@ -1226,6 +1702,219 @@ export default function ClientServices() {
                                         Submit Receipt ({effectivePayableAzn.toFixed(2)} AZN)
                                     </>
                                 )}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Package Upgrade Checkout Modal (Paid Dossiers — Upgrade-Only) */}
+            {upgradeTargetPkg && (
+                <div className="checkout-modal-overlay" onClick={() => !isUpgrading && setUpgradeTargetPkg(null)}>
+                    <div className="checkout-modal-card fade-in" onClick={e => e.stopPropagation()}>
+                        <div className="checkout-modal-header">
+                            <div className="modal-title-group">
+                                <h3>Upgrade Package</h3>
+                                {dossierNumber && <span className="modal-dossier-tag">Dossier: {dossierNumber}</span>}
+                            </div>
+                            <button
+                                type="button"
+                                className="modal-close-btn"
+                                onClick={() => { setUpgradeTargetPkg(null); setUpgradePromo(null); }}
+                                disabled={isUpgrading}
+                            >
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                            </button>
+                        </div>
+
+                        <div className="checkout-modal-body">
+                            <div className="modal-items-review-list">
+                                <div className="modal-review-row">
+                                    <div className="modal-review-info">
+                                        <span className="modal-srv-title">Current Package (Locked)</span>
+                                        <span className="modal-srv-target">{currentPackageDisplay.name}</span>
+                                    </div>
+                                    <span className="modal-srv-price">€{Number(currentPackageDisplay.priceEur || 0).toFixed(2)} / pax</span>
+                                </div>
+                                <div className="modal-review-row">
+                                    <div className="modal-review-info">
+                                        <span className="modal-srv-title">Upgrading To</span>
+                                        <span className="modal-srv-target">{upgradeTargetPkg.name} ({paxCount} applicant{paxCount > 1 ? 's' : ''})</span>
+                                    </div>
+                                    <span className="modal-srv-price">€{Number(upgradeTargetPkg.priceEur || 0).toFixed(2)} / pax</span>
+                                </div>
+                                <div className="modal-review-row">
+                                    <div className="modal-review-info">
+                                        <span className="modal-srv-title">Upgrade Price Difference</span>
+                                        <span className="modal-srv-target">+€{upgradeDeltaPerPaxEur.toFixed(2)} × {paxCount} applicant{paxCount > 1 ? 's' : ''}</span>
+                                    </div>
+                                    <span className="modal-srv-price">{(upgradeGrossEur * exchangeRate).toFixed(2)} AZN (€{upgradeGrossEur.toFixed(2)})</span>
+                                </div>
+                            </div>
+
+                            <PromoCodeInput
+                                targetType="ADDITIONAL_SERVICES"
+                                dossierId={dossierId}
+                                upgradePackageId={upgradeTargetPkg.id}
+                                grossAmountEur={upgradeGrossEur}
+                                displayCurrency="AZN"
+                                exchangeRate={exchangeRate}
+                                appliedPromo={upgradePromo}
+                                onPromoChange={setUpgradePromo}
+                                disabled={isUpgrading}
+                                resetKey={`upgrade-${dossierId || ''}-${upgradeTargetPkg.id}`}
+                            />
+
+                            {/* Payment Method Selector */}
+                            <div style={{ marginTop: '16px', marginBottom: '16px' }}>
+                                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 700, color: '#0F1E36', marginBottom: '8px' }}>
+                                    Select Payment Method:
+                                </label>
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+                                    <button
+                                        type="button"
+                                        onClick={() => setPaymentMethod('WALLET')}
+                                        style={{
+                                            padding: '8px 10px',
+                                            borderRadius: '8px',
+                                            border: paymentMethod === 'WALLET' ? '2px solid #2563EB' : '1px solid #CBD5E1',
+                                            background: paymentMethod === 'WALLET' ? '#EFF6FF' : '#FFFFFF',
+                                            fontWeight: 700,
+                                            fontSize: '0.82rem',
+                                            color: paymentMethod === 'WALLET' ? '#1E3A8A' : '#475569',
+                                            cursor: 'pointer'
+                                        }}
+                                    >
+                                        Wallet (€{walletBalanceEur.toFixed(2)})
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setPaymentMethod('CARD')}
+                                        style={{
+                                            padding: '8px 10px',
+                                            borderRadius: '8px',
+                                            border: paymentMethod === 'CARD' ? '2px solid #2563EB' : '1px solid #CBD5E1',
+                                            background: paymentMethod === 'CARD' ? '#EFF6FF' : '#FFFFFF',
+                                            fontWeight: 700,
+                                            fontSize: '0.82rem',
+                                            color: paymentMethod === 'CARD' ? '#1E3A8A' : '#475569',
+                                            cursor: 'pointer'
+                                        }}
+                                    >
+                                        Card (Online)
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setPaymentMethod('BANK_SLIP')}
+                                        style={{
+                                            padding: '8px 10px',
+                                            borderRadius: '8px',
+                                            border: paymentMethod === 'BANK_SLIP' ? '2px solid #2563EB' : '1px solid #CBD5E1',
+                                            background: paymentMethod === 'BANK_SLIP' ? '#EFF6FF' : '#FFFFFF',
+                                            fontWeight: 700,
+                                            fontSize: '0.82rem',
+                                            color: paymentMethod === 'BANK_SLIP' ? '#1E3A8A' : '#475569',
+                                            cursor: 'pointer'
+                                        }}
+                                    >
+                                        Bank Wire Slip
+                                    </button>
+                                </div>
+                            </div>
+
+                            {paymentMethod === 'WALLET' ? (
+                                <div style={{ background: '#F8FAFC', border: '1.5px solid #BFDBFE', borderRadius: '12px', padding: '14px' }}>
+                                    <p style={{ margin: '0 0 8px 0', fontSize: '0.84rem', color: '#64748B' }}>
+                                        Available Wallet Balance: <strong style={{ color: walletBalanceEur + 0.005 >= effectiveUpgradeEur ? '#059669' : '#DC2626' }}>€{walletBalanceEur.toFixed(2)}</strong>
+                                    </p>
+                                    {effectiveUpgradeEur > 0 && walletBalanceEur + 0.005 < effectiveUpgradeEur ? (
+                                        <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: '6px', padding: '8px 12px', fontSize: '0.8rem', color: '#B91C1C' }}>
+                                            Insufficient balance to cover this package upgrade. Top up your wallet or select Card / Bank Wire.
+                                        </div>
+                                    ) : (
+                                        <div style={{ background: '#ECFDF5', border: '1px solid #A7F3D0', borderRadius: '6px', padding: '8px 12px', fontSize: '0.8rem', color: '#047857' }}>
+                                            Only the exact upgrade difference will be deducted and your new package terms will lock immediately.
+                                        </div>
+                                    )}
+                                </div>
+                            ) : paymentMethod === 'BANK_SLIP' ? (
+                                <div style={{ background: '#F8FAFC', border: '1.5px solid #CBD5E1', borderRadius: '12px', padding: '14px' }}>
+                                    <p style={{ margin: '0 0 10px 0', fontSize: '0.78rem', color: '#64748B' }}>
+                                        Transfer {effectiveUpgradeAzn.toFixed(2)} AZN (€{effectiveUpgradeEur.toFixed(2)}) and attach your official bank receipt below:
+                                    </p>
+                                    <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '8px' }}>
+                                        <input
+                                            type="text"
+                                            value={slipBankName}
+                                            onChange={(e) => setSlipBankName(e.target.value)}
+                                            placeholder="Bank Name"
+                                            style={{ width: '100%', padding: '8px 12px', border: '1px solid #CBD5E1', borderRadius: '6px', fontSize: '0.84rem' }}
+                                        />
+                                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                                            <input
+                                                type="text"
+                                                value={slipSenderName}
+                                                onChange={(e) => setSlipSenderName(e.target.value)}
+                                                placeholder="Sender Full Name"
+                                                style={{ width: '100%', padding: '8px 12px', border: '1px solid #CBD5E1', borderRadius: '6px', fontSize: '0.84rem' }}
+                                            />
+                                            <input
+                                                type="text"
+                                                value={slipReceiptNumber}
+                                                onChange={(e) => setSlipReceiptNumber(e.target.value)}
+                                                placeholder="Receipt Number"
+                                                style={{ width: '100%', padding: '8px 12px', border: '1px solid #CBD5E1', borderRadius: '6px', fontSize: '0.84rem' }}
+                                            />
+                                        </div>
+                                        <input
+                                            type="file"
+                                            accept=".pdf,.jpg,.jpeg,.png"
+                                            onChange={(e) => setSlipFile(e.target.files?.[0] || null)}
+                                            style={{ width: '100%', padding: '8px', border: '1px dashed #CBD5E1', borderRadius: '6px', fontSize: '0.84rem', background: '#FFFFFF' }}
+                                        />
+                                    </div>
+                                </div>
+                            ) : (
+                                <div style={{ background: '#F8FAFC', border: '1.5px solid #CBD5E1', borderRadius: '12px', padding: '14px' }}>
+                                    <p style={{ margin: 0, fontSize: '0.82rem', color: '#334155' }}>
+                                        Secure 3D-Secure card settlement for <strong>{effectiveUpgradeAzn.toFixed(2)} AZN (€{effectiveUpgradeEur.toFixed(2)})</strong>. Your package and newly included services activate immediately upon confirmation.
+                                    </p>
+                                </div>
+                            )}
+
+                            <div className="modal-total-summary-row" style={{ marginTop: '14px' }}>
+                                <span>Upgrade Total Payable:</span>
+                                <span className="modal-grand-amount">
+                                    {effectiveUpgradeAzn.toFixed(2)} AZN (€{effectiveUpgradeEur.toFixed(2)})
+                                </span>
+                            </div>
+                        </div>
+
+                        <div className="checkout-modal-footer">
+                            <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={() => { setUpgradeTargetPkg(null); setUpgradePromo(null); }}
+                                disabled={isUpgrading}
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                className="btn-primary modal-confirm-btn"
+                                onClick={executePackageUpgrade}
+                                disabled={isUpgrading || (paymentMethod === 'WALLET' && effectiveUpgradeEur > 0 && walletBalanceEur + 0.005 < effectiveUpgradeEur)}
+                                style={{ background: '#0F1E36', borderColor: '#0F1E36' }}
+                            >
+                                {isUpgrading
+                                    ? 'Processing Upgrade...'
+                                    : effectiveUpgradeEur <= 0
+                                      ? 'Confirm Free Promo Upgrade (€0.00)'
+                                      : paymentMethod === 'WALLET'
+                                        ? `Pay ${effectiveUpgradeAzn.toFixed(2)} AZN & Upgrade`
+                                        : paymentMethod === 'CARD'
+                                          ? `Pay ${effectiveUpgradeAzn.toFixed(2)} AZN with Card`
+                                          : `Submit Upgrade Slip (${effectiveUpgradeAzn.toFixed(2)} AZN)`}
                             </button>
                         </div>
                     </div>

@@ -1,8 +1,13 @@
 import { apiClient } from '../client';
+import type { DashboardRange } from '@/shared/types/admin.types';
+import type { CorporateBatchStageFilter, CorporateDashboardAnalytics } from '@/shared/types/corporate.types';
 
 export interface CreateBatchPayload {
   name: string;
   destination: string;
+  countryId?: string;
+  visaTypeId?: string;
+  visaPurposeId?: string;
   travelDate: string;
   duration?: string;
   projectReason?: string;
@@ -10,6 +15,8 @@ export interface CreateBatchPayload {
   packagePrice?: number;
   appointmentDate?: string;
   appointmentTime?: string;
+  timeSlotId?: string;
+  visaCenter?: string;
   employees?: any[];
   totalAmount?: number;
   paymentMethod?: string;
@@ -76,10 +83,28 @@ export interface ExpiryRadarResponse {
 }
 
 export const corporateService = {
-  getDelegationProfile: (token: string) =>
-    apiClient.get(`/corporate/delegation/profile?token=${token}`),
+  getAnalytics: (params?: { range?: DashboardRange; batchStatus?: CorporateBatchStageFilter }) => {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    if (params?.batchStatus && params.batchStatus !== 'ALL') qs.set('batchStatus', params.batchStatus);
+    const queryStr = qs.toString();
+    return apiClient.get<{ data?: { analytics: CorporateDashboardAnalytics }; analytics?: CorporateDashboardAnalytics }>(
+      `/corporate/analytics${queryStr ? `?${queryStr}` : ''}`
+    );
+  },
+
+  getDelegationProfile: (token: string, batchId?: string | null) => {
+    const qs = new URLSearchParams({ token });
+    if (batchId) qs.set('batchId', batchId);
+    return apiClient.get(`/corporate/delegation/profile?${qs.toString()}`);
+  },
+
+  uploadDelegationDoc: (formData: FormData) =>
+    apiClient.post('/corporate/delegation/upload', formData),
 
   getBatches: () => apiClient.get('/corporate/batches'),
+
+  getBatchById: (batchId: string) => apiClient.get(`/corporate/batches/${batchId}`),
 
   createBatch: (payload: CreateBatchPayload) => apiClient.post('/corporate/batches', payload),
 
@@ -136,10 +161,13 @@ export const corporateService = {
 
   submitDelegationForm: (payload: {
     token: string;
+    batchId?: string | null;
     passportNumber?: string;
     dob?: string;
     passportExpiry?: string;
     phone?: string;
+    vcmsAnswers?: any[];
+    formDataJson?: Record<string, any>;
   }) => apiClient.post('/corporate/delegation/submit', payload),
 
   getInvoicePdf: (invoiceId: string) =>

@@ -6,6 +6,7 @@ export interface UploadDocPayload {
   requiredDocumentType: string;
   purposeDocumentConfigId?: string;
   globalDocumentCode?: string;
+  additionalDocumentRequestId?: string;
   isMandatory?: boolean;
   isSharedWithFamily?: boolean;
   file: File;
@@ -22,6 +23,9 @@ export const documentService = {
     }
     if (payload.globalDocumentCode) {
       formData.append('globalDocumentCode', payload.globalDocumentCode);
+    }
+    if (payload.additionalDocumentRequestId) {
+      formData.append('additionalDocumentRequestId', payload.additionalDocumentRequestId);
     }
     if (payload.isMandatory !== undefined) {
       formData.append('isMandatory', String(payload.isMandatory));

@@ -164,10 +164,20 @@ export default function Step1Destination({ data, updateData }: Step1Props) {
         ? longStayOptions
         : shortStayOptions;
 
+  const clearStaleAppointment = () => {
+    updateData('providerId', '');
+    updateData('visaCenter', '');
+    updateData('appointmentDate', '');
+    updateData('appointmentTime', '');
+    updateData('timeSlotId', '');
+  };
+
   const handleCountrySelect = (c: DestinationCountry) => {
+    const isDifferent = c.id !== data.countryId || c.code !== data.countryCode;
     updateData('country', c.nameEn);
     updateData('countryId', c.id);
     updateData('countryCode', c.code);
+    if (isDifferent) clearStaleAppointment();
     const matched = vcmsCountries.find((vc) => vc.id === c.id || vc.code === c.code);
     if (matched?.visaTypes?.length) {
       const vt =
@@ -332,6 +342,7 @@ export default function Step1Destination({ data, updateData }: Step1Props) {
                   key={vt.id}
                   className={`duration-card ${isSelected ? 'selected' : ''}`}
                   onClick={() => {
+                    if (vt.id !== data.visaTypeId) clearStaleAppointment();
                     updateData('visaTypeId', vt.id);
                     updateData('visaTypeName', vt.nameEn);
                     updateData('duration', isLong ? 'long' : 'short');
@@ -431,6 +442,7 @@ export default function Step1Destination({ data, updateData }: Step1Props) {
               updateData('projectReason', val);
               const matchedP = dynamicPurposes.find((p: any) => p.nameEn === val);
               if (matchedP) {
+                if (matchedP.id !== data.visaPurposeId) clearStaleAppointment();
                 updateData('visaPurposeId', matchedP.id);
                 updateData('visaPurposeName', matchedP.nameEn);
                 const fee = matchedP.consularFeeOverride ?? activeVisaType?.defaultFeeEur;

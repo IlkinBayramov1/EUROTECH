@@ -216,7 +216,11 @@ export function useUnifiedApplicant(dossierId: string, applicantId: string) {
     }
   }, [dossierId, applicantId, formData, showSuccess, showError]);
 
-  const progress = calculateFormProgress(formData);
+  const rawSavedProgress = (applicant as any)?.formDataJson?.formProgress;
+  const progress =
+    typeof rawSavedProgress === 'number' && !isNaN(rawSavedProgress)
+      ? Math.max(0, Math.min(100, Math.round(rawSavedProgress)))
+      : 0;
 
   return {
     loading,

@@ -1,11 +1,12 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { agentService, appointmentService, documentService, dossierService, paymentService } from '@/shared/api/services';
+import React, { useState, useEffect, useMemo } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { agentService, appointmentService, dossierService, paymentService } from '@/shared/api/services';
 import { useToast } from '@/shared/context/ToastContext';
 import { getFileUrl } from '@/shared/utils/file.util';
 import { downloadRosterTemplate } from '@/shared/utils/excelParser';
 import SchengenQuestionnaire from '@/modules/applicant/components/SchengenQuestionnaire/SchengenQuestionnaire';
-import { DEFAULT_SCHENGEN_FORM_DATA } from '@/modules/applicant/types/applicant.types';
+import ApplicantDocumentDesk from '@/modules/applicant/components/DocumentDesk/ApplicantDocumentDesk';
+import { DEFAULT_SCHENGEN_FORM_DATA, type DossierContext, type UnifiedApplicant } from '@/modules/applicant/types/applicant.types';
 import { usePricingCatalog } from '@/shared/hooks/usePricingCatalog';
 import PromoCodeInput from '@/shared/components/PromoCodeInput/PromoCodeInput';
 import type { PromoValidationResult } from '@/shared/api/services/promo.service';
@@ -15,7 +16,10 @@ import './AgentGroups.css';
 export interface ApplicantDoc {
     id: string;
     requiredDocumentType: string;
+    purposeDocumentConfigId?: string | null;
+    globalDocumentCode?: string | null;
     fileUrl: string;
+    fileName?: string;
     originalFileName?: string;
     status: 'PENDING' | 'VERIFIED' | 'NEEDS_CORRECTION' | 'REJECTED';
     operatorNotes?: string;
@@ -29,10 +33,15 @@ export interface Applicant {
     lastName: string;
     passport: string;
     dob?: string;
+    nationality?: string;
+    gender?: string;
     issueDate?: string;
     expiryDate?: string;
     status: 'pending' | 'verified' | 'action_req';
     formProgress: number;
+    uploadedVcmsDocsCount?: number;
+    vcmsRequiredDocsCount?: number;
+    vcmsMandatoryDocsCount?: number;
     dossierId: string;
     documents: ApplicantDoc[];
     formDataJson?: any;
@@ -51,6 +60,29 @@ export interface Group {
     packageTier?: string;
     applicants: Applicant[];
     dossierId?: string;
+    dossierStatus?: string;
+    country?: {
+        id: string;
+        code: string;
+        nameEn: string;
+        nameAz: string;
+    } | null;
+    visaType?: {
+        id: string;
+        code: string;
+        nameEn: string;
+        nameAz?: string;
+    } | null;
+    visaPurpose?: {
+        id: string;
+        code: string;
+        nameEn: string;
+        nameAz?: string;
+    } | null;
+    vcmsPurposeId?: string | null;
+    vcmsRequiredDocsCount?: number;
+    vcmsMandatoryDocsCount?: number;
+    vcmsTotalQuestionsCount?: number;
     paymentStatus?: 'PENDING' | 'PAID' | 'REFUNDED';
     totalFee?: number;
     ratePerPax?: number;
@@ -64,16 +96,9 @@ export interface Group {
     } | null;
 }
 
-const REQUIRED_DOC_TYPES = [
-    { type: 'PASSPORT', title: 'Valid Passport Copy', desc: 'Scanned color copy of the primary passport page (clear bio-data and photo).' },
-    { type: 'BIOMETRIC_PHOTO', title: 'ICAO Biometric Photograph', desc: 'Recent color photo measuring 3.5 x 4.5 cm with light background, meeting ICAO standards.' },
-    { type: 'INSURANCE', title: 'Schengen Travel Medical Insurance', desc: 'Medical insurance certificate covering minimum €30,000 for emergency treatment and repatriation.' },
-    { type: 'FLIGHT_ITINERARY', title: 'Roundtrip Flight Reservation', desc: 'Confirmed booking itinerary showing entry and exit dates matching travel parameters.' },
-    { type: 'BANK_STATEMENT', title: 'Proof of Financial Solvency', desc: 'Official bank account statement covering the past 3-6 months with bank stamp.' },
-];
-
 export default function AgentGroups() {
     const navigate = useNavigate();
+    const [searchParams] = useSearchParams();
     const { showSuccess, showError } = useToast();
     const { packages: adminPackages, calculateLiveFees } = usePricingCatalog();
     const activeAdminPackages = (adminPackages || []).filter(p => p.isActive !== false);
@@ -87,19 +112,28 @@ export default function AgentGroups() {
 
     // Manage View State-ləri
     const [manageTab, setManageTab] = useState<'form' | 'docs' | 'packages'>('form');
-    const [currentFormStep, setCurrentFormStep] = useState(1);
+    const [vcmsFormProgress, setVcmsFormProgress] = useState<number | null>(null);
+    const [vcmsRefreshKey, setVcmsRefreshKey] = useState<number>(0);
     const [isSaving, setIsSaving] = useState(false);
-    const [uploadingDocType, setUploadingDocType] = useState<string | null>(null);
 
-    // Applicant Form Edit State (Official 37-Point Schengen Questionnaire)
+    // Applicant Form Edit State (synced profile fallback for VCMS pre-fill)
     const [applicantFormData, setApplicantFormData] = useState<Record<string, any>>({
         ...DEFAULT_SCHENGEN_FORM_DATA,
     });
 
-    // Filter & Search State-ləri
-    const [searchQuery, setSearchQuery] = useState('');
-    const [destinationFilter, setDestinationFilter] = useState('ALL');
-    const [statusFilter, setStatusFilter] = useState('ALL');
+    // Filter & Search State-ləri (initialized from URL query params if routed from Dashboard/Topbar)
+    const [searchQuery, setSearchQuery] = useState(() => searchParams.get('search') || '');
+    const [destinationFilter, setDestinationFilter] = useState(() => searchParams.get('destination') || 'ALL');
+    const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') || 'ALL');
+
+    useEffect(() => {
+        const q = searchParams.get('search');
+        const dest = searchParams.get('destination');
+        const st = searchParams.get('status');
+        if (q !== null) setSearchQuery(q);
+        if (dest !== null) setDestinationFilter(dest || 'ALL');
+        if (st !== null) setStatusFilter(st || 'ALL');
+    }, [searchParams]);
 
     // Modal State-ləri (Group Settings)
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -135,10 +169,6 @@ export default function AgentGroups() {
     const [slipFile, setSlipFile] = useState<File | null>(null);
     const [appliedPromo, setAppliedPromo] = useState<PromoValidationResult | null>(null);
 
-    // Hidden file input ref
-    const fileInputRef = useRef<HTMLInputElement>(null);
-    const [targetUploadType, setTargetUploadType] = useState<string>('');
-
     // Qrupları Verilənlər Bazasından Yükləmə Funksiyası
     const fetchGroups = async () => {
         try {
@@ -149,26 +179,38 @@ export default function AgentGroups() {
                     const primaryDossier = g.dossiers?.[0] || {};
                     const primaryDossierId = primaryDossier.id || '';
                     const rawApplicants = g.applicants || primaryDossier.applicants || [];
+                    const vcmsPurposeId = g.vcmsPurposeId || primaryDossier.visaPurposeId || null;
+                    const vcmsRequiredDocsCount = Number(g.vcmsRequiredDocsCount ?? 0);
+                    const vcmsMandatoryDocsCount = Number(g.vcmsMandatoryDocsCount ?? 0);
 
                     const mappedApplicants: Applicant[] = rawApplicants.map((a: any) => {
                         const docs: ApplicantDoc[] = (a.documents || []).map((d: any) => ({
                             id: d.id,
                             requiredDocumentType: d.requiredDocumentType || d.type || 'DOCUMENT',
+                            purposeDocumentConfigId: d.purposeDocumentConfigId || null,
+                            globalDocumentCode: d.globalDocumentCode || null,
                             fileUrl: d.fileUrl,
-                            originalFileName: d.originalFileName,
+                            fileName: d.fileName,
+                            originalFileName: d.originalFileName || d.fileName,
                             status: d.status || 'PENDING',
                             operatorNotes: d.operatorNotes,
                             createdAt: d.createdAt,
                         }));
 
-                        const hasRejected = docs.some(d => d.status === 'REJECTED');
+                        const hasRejected = docs.some(d => d.status === 'REJECTED' || d.status === 'NEEDS_CORRECTION');
                         const verifiedCount = docs.filter(d => d.status === 'VERIFIED').length;
-                        const allVerified = docs.length >= 3 && verifiedCount === docs.length;
+                        const minRequired = vcmsPurposeId ? Math.max(1, vcmsMandatoryDocsCount || vcmsRequiredDocsCount) : 1;
+                        const allVerified = docs.length >= minRequired && verifiedCount === docs.length;
 
                         const applicantStatus: 'verified' | 'pending' | 'action_req' =
                             hasRejected ? 'action_req' : (allVerified ? 'verified' : 'pending');
 
-                        const formProgress = a.formDataJson?.formProgress || (allVerified ? 100 : docs.length > 0 ? 50 : 25);
+                        const formProgress =
+                            typeof a.vcmsFormProgress === 'number'
+                                ? a.vcmsFormProgress
+                                : typeof a.formDataJson?.formProgress === 'number'
+                                  ? a.formDataJson.formProgress
+                                  : 0;
 
                         return {
                             id: a.id,
@@ -177,10 +219,16 @@ export default function AgentGroups() {
                             lastName: a.lastName || '',
                             passport: a.passportNumber || 'P0000000',
                             dob: a.birthDate ? String(a.birthDate).split('T')[0] : a.formDataJson?.dob || '',
+                            nationality: a.nationality || a.formDataJson?.nationality || '',
+                            gender: a.gender || a.formDataJson?.gender || '',
                             issueDate: a.formDataJson?.issueDate || '',
                             expiryDate: a.formDataJson?.expiryDate || '',
                             status: applicantStatus,
                             formProgress,
+                            uploadedVcmsDocsCount:
+                                typeof a.uploadedVcmsDocsCount === 'number' ? a.uploadedVcmsDocsCount : docs.length,
+                            vcmsRequiredDocsCount,
+                            vcmsMandatoryDocsCount,
                             dossierId: a.dossierId || primaryDossierId,
                             documents: docs,
                             formDataJson: a.formDataJson || {},
@@ -200,7 +248,7 @@ export default function AgentGroups() {
                         id: g.id,
                         code: g.code || g.id,
                         name: g.name,
-                        destination: g.destination || 'Europe / Schengen',
+                        destination: primaryDossier.country?.nameEn || g.destination || 'Europe / Schengen',
                         travelDate: g.travelDate ? String(g.travelDate).split('T')[0] : 'N/A',
                         duration: (g.duration as 'short' | 'long') || 'short',
                         projectReason: g.projectReason || 'Tourism',
@@ -209,6 +257,35 @@ export default function AgentGroups() {
                         packageTier: String(g.packageTier || mappedApplicants[0]?.formDataJson?.package || 'standard').toLowerCase(),
                         applicants: mappedApplicants,
                         dossierId: primaryDossierId,
+                        dossierStatus: primaryDossier.status || 'RECEIVED',
+                        country: primaryDossier.country
+                            ? {
+                                  id: primaryDossier.country.id,
+                                  code: primaryDossier.country.code,
+                                  nameEn: primaryDossier.country.nameEn,
+                                  nameAz: primaryDossier.country.nameAz || primaryDossier.country.nameEn,
+                              }
+                            : null,
+                        visaType: primaryDossier.visaType
+                            ? {
+                                  id: primaryDossier.visaType.id,
+                                  code: primaryDossier.visaType.code,
+                                  nameEn: primaryDossier.visaType.nameEn,
+                                  nameAz: primaryDossier.visaType.nameAz,
+                              }
+                            : null,
+                        visaPurpose: primaryDossier.visaPurpose
+                            ? {
+                                  id: primaryDossier.visaPurpose.id,
+                                  code: primaryDossier.visaPurpose.code,
+                                  nameEn: primaryDossier.visaPurpose.nameEn,
+                                  nameAz: primaryDossier.visaPurpose.nameAz,
+                              }
+                            : null,
+                        vcmsPurposeId,
+                        vcmsRequiredDocsCount,
+                        vcmsMandatoryDocsCount,
+                        vcmsTotalQuestionsCount: Number(g.vcmsTotalQuestionsCount ?? 0),
                         paymentStatus: primaryDossier.paymentStatus || 'PENDING',
                         totalFee: Number(g.totalAmount || primaryDossier.totalAmount || primaryDossier.totalFee || (mappedApplicants.length * 145) || 145),
                         ratePerPax: Number(g.ratePerPax || 20),
@@ -217,6 +294,17 @@ export default function AgentGroups() {
                     };
                 });
                 setGroups(mapped);
+
+                // Keep currently open manage-view group & applicant synchronized with latest DB state
+                setActiveGroup((prevGrp) => {
+                    if (!prevGrp) return null;
+                    const updatedGrp = mapped.find((m) => m.id === prevGrp.id) || prevGrp;
+                    setActiveApplicant((prevApp) => {
+                        if (!prevApp) return null;
+                        return updatedGrp.applicants.find((a) => a.id === prevApp.id) || prevApp;
+                    });
+                    return updatedGrp;
+                });
             }
         } catch (err: any) {
             console.error('Failed to load agent groups from DB:', err);
@@ -298,8 +386,8 @@ export default function AgentGroups() {
             passportExpiry: applicant.expiryDate || savedForm.passportExpiry || '',
             destination: group.destination || savedForm.destination || 'Hungary',
         });
+        setVcmsFormProgress(applicant.formProgress ?? null);
         setManageTab('form');
-        setCurrentFormStep(1);
         setView('manage');
     };
 
@@ -307,6 +395,7 @@ export default function AgentGroups() {
         setView('list');
         setActiveGroup(null);
         setActiveApplicant(null);
+        setVcmsFormProgress(null);
     };
 
     // Qrupun Emala Göndərilməsi (Real DB Submit)
@@ -405,81 +494,19 @@ export default function AgentGroups() {
         }
     };
 
-    // Sərnişin Anket Məlumatlarının Saxlanması (Real DB Update)
+    // Sərnişin Anket Məlumatlarının Saxlanması (Real DB Update + VCMS refresh)
     const handleSaveForm = async (e?: React.FormEvent) => {
         if (e && e.preventDefault) e.preventDefault();
         if (!activeGroup || !activeApplicant) return;
 
         setIsSaving(true);
         try {
-            await agentService.saveApplicantForm(activeGroup.id, activeApplicant.id, applicantFormData);
-
-            // Update local state
-            setActiveApplicant(prev => prev ? {
-                ...prev,
-                firstName: applicantFormData.firstName,
-                lastName: applicantFormData.lastName,
-                fullName: `${applicantFormData.firstName} ${applicantFormData.lastName}`.trim(),
-                passport: applicantFormData.passportNumber,
-                dob: applicantFormData.birthDate || applicantFormData.dob,
-                expiryDate: applicantFormData.passportExpiry || applicantFormData.expiryDate,
-                formDataJson: { ...prev.formDataJson, ...applicantFormData },
-                formProgress: 100,
-            } : null);
-
-            showSuccess('Traveler Schengen application (37 points) saved successfully!');
+            setVcmsRefreshKey((k) => k + 1);
             await fetchGroups();
         } catch (e: any) {
-            showError(e.message || 'Anket məlumatlarını saxlamaq mümkün olmadı.');
+            showError(e.message || 'Anket məlumatlarını yeniləmək mümkün olmadı.');
         } finally {
             setIsSaving(false);
-        }
-    };
-
-    // Real Sənəd Yükləməsi (Real DB File Upload)
-    const triggerUpload = (docType: string) => {
-        setTargetUploadType(docType);
-        if (fileInputRef.current) {
-            fileInputRef.current.value = '';
-            fileInputRef.current.click();
-        }
-    };
-
-    const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file || !activeApplicant) return;
-
-        setUploadingDocType(targetUploadType);
-        try {
-            await documentService.uploadDocument({
-                dossierId: activeApplicant.dossierId,
-                applicantId: activeApplicant.id,
-                requiredDocumentType: targetUploadType,
-                isMandatory: true,
-                file,
-            });
-
-            showSuccess(`${targetUploadType} sənədi uğurla sistemə yükləndi və bazada qeydiyyata alındı!`);
-            await fetchGroups();
-
-            // Refresh active applicant documents
-            const updatedGroupRes = await agentService.getGroupById(activeGroup?.id || '');
-            if (updatedGroupRes.data?.group) {
-                const refreshedGroup = updatedGroupRes.data.group;
-                const foundApp = refreshedGroup.dossiers?.[0]?.applicants?.find((a: any) => a.id === activeApplicant.id);
-                if (foundApp) {
-                    setActiveApplicant(prev => prev ? {
-                        ...prev,
-                        documents: foundApp.documents || [],
-                    } : null);
-                }
-            }
-        } catch (err: any) {
-            console.error('File upload error:', err);
-            showError(err.message || 'Faylı yükləmək mümkün olmadı.');
-        } finally {
-            setUploadingDocType(null);
-            setTargetUploadType('');
         }
     };
 
@@ -496,44 +523,6 @@ export default function AgentGroups() {
             }
         } catch (e: any) {
             showError(e.message || 'Sərnişini silmək mümkün olmadı.');
-        }
-    };
-
-    // Sənədi Açmaq / Baxmaq (View Document)
-    const handleViewDoc = (doc: ApplicantDoc) => {
-        if (!doc.fileUrl) {
-            showError('Sənəd faylı tapılmadı.');
-            return;
-        }
-        const fullUrl = getFileUrl(doc.fileUrl);
-        window.open(fullUrl, '_blank');
-    };
-
-    // Sənədi Bazadan Silmək (Remove Document)
-    const handleRemoveDoc = async (doc: ApplicantDoc) => {
-        if (!confirm('Bu sənədi silmək istədiyinizə əminsiniz?')) return;
-        try {
-            await documentService.deleteDocument(doc.id);
-            showSuccess('Sənəd uğurla silindi.');
-            await fetchGroups();
-
-            // Refresh active applicant documents
-            if (activeGroup && activeApplicant) {
-                const updatedGroupRes = await agentService.getGroupById(activeGroup.id);
-                if (updatedGroupRes.data?.group) {
-                    const refreshedGroup = updatedGroupRes.data.group;
-                    const foundApp = refreshedGroup.dossiers?.[0]?.applicants?.find((a: any) => a.id === activeApplicant.id);
-                    if (foundApp) {
-                        setActiveApplicant(prev => prev ? {
-                            ...prev,
-                            documents: foundApp.documents || [],
-                        } : null);
-                    }
-                }
-            }
-        } catch (e: any) {
-            console.error('Doc remove error:', e);
-            showError(e.message || 'Sənədi silmək mümkün olmadı.');
         }
     };
 
@@ -904,15 +893,6 @@ export default function AgentGroups() {
     if (view === 'list') {
         return (
             <div className="agent-groups-content fade-in">
-                {/* Gizli Fayl Girişi */}
-                <input 
-                    type="file" 
-                    ref={fileInputRef} 
-                    style={{ display: 'none' }} 
-                    accept=".pdf,.jpg,.jpeg,.png" 
-                    onChange={handleFileSelected} 
-                />
-
                 {/* --- HEADER --- */}
                 <div className="agent-groups-header">
                     <div className="header-left">
@@ -1191,8 +1171,12 @@ export default function AgentGroups() {
                                                                 .toUpperCase()
                                                                 .slice(0, 2);
 
-                                                            const docCount = app.documents.length;
-                                                            const isComplete = docCount >= 3 && app.status === 'verified';
+                                                            const docCount = app.uploadedVcmsDocsCount ?? app.documents.length;
+                                                            const requiredTotal = group.vcmsPurposeId ? (group.vcmsRequiredDocsCount ?? 0) : app.documents.length;
+                                                            const isComplete =
+                                                                requiredTotal > 0 &&
+                                                                docCount >= (group.vcmsMandatoryDocsCount || requiredTotal) &&
+                                                                app.status === 'verified';
 
                                                             return (
                                                                 <tr key={app.id}>
@@ -1217,7 +1201,13 @@ export default function AgentGroups() {
                                                                     </td>
                                                                     <td>
                                                                         <span className={`cell-docs-tag ${isComplete ? 'complete' : 'missing'}`}>
-                                                                            {isComplete ? `All Uploaded (${REQUIRED_DOC_TYPES.length}/${REQUIRED_DOC_TYPES.length})` : `${docCount}/${REQUIRED_DOC_TYPES.length} Uploaded`}
+                                                                            {group.vcmsPurposeId
+                                                                                ? requiredTotal === 0
+                                                                                    ? 'No Docs Configured'
+                                                                                    : isComplete
+                                                                                      ? `All Uploaded (${docCount}/${requiredTotal})`
+                                                                                      : `${docCount}/${requiredTotal} Uploaded`
+                                                                                : `${docCount} Uploaded`}
                                                                         </span>
                                                                     </td>
                                                                     <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -1764,29 +1754,50 @@ export default function AgentGroups() {
     }
 
     // ==========================================
-    // RENDER: VIEW 2 - Sərnişin İdarəetmə Paneli (Form & Docs)
+    // RENDER: VIEW 2 - Sərnişin İdarəetmə Paneli (VCMS Form & Docs)
     // ==========================================
-    const formSteps = [
-        { id: 1, title: 'Your plans' }, 
-        { id: 2, title: 'Your information' }, 
-        { id: 3, title: 'Your last visa' }, 
-        { id: 4, title: 'Your stay' }, 
-        { id: 5, title: 'Your contacts' }
-    ];
+    const manageDossierContext: DossierContext | null = activeGroup && activeApplicant
+        ? {
+              id: activeApplicant.dossierId || activeGroup.dossierId || activeGroup.id,
+              dossierNumber: activeGroup.code || activeGroup.id,
+              portalType: 'GROUP_AGENT',
+              status: activeGroup.dossierStatus || activeGroup.status,
+              currentStep: 1,
+              countryId: activeGroup.country?.id,
+              country: activeGroup.country || {
+                  id: '',
+                  code: '',
+                  nameEn: activeGroup.destination,
+                  nameAz: activeGroup.destination,
+              },
+              visaTypeId: activeGroup.visaType?.id || null,
+              visaType: activeGroup.visaType || null,
+              visaPurposeId: activeGroup.visaPurpose?.id || activeGroup.vcmsPurposeId || null,
+              visaPurpose: activeGroup.visaPurpose || null,
+          }
+        : null;
 
-    const uploadedDocTypes = new Set(activeApplicant?.documents.map(d => d.requiredDocumentType) || []);
+    const manageUnifiedApplicant: UnifiedApplicant | null = activeApplicant
+        ? {
+              id: activeApplicant.id,
+              dossierId: activeApplicant.dossierId || activeGroup?.dossierId || '',
+              firstName: activeApplicant.firstName,
+              lastName: activeApplicant.lastName,
+              passportNumber: activeApplicant.passport,
+              birthDate: activeApplicant.dob,
+              nationality: activeApplicant.nationality,
+              gender: activeApplicant.gender,
+              formDataJson: activeApplicant.formDataJson || {},
+              documents: activeApplicant.documents,
+          }
+        : null;
+
+    const displayedFormPct = vcmsFormProgress !== null ? vcmsFormProgress : activeApplicant?.formProgress ?? 0;
+    const displayedUploadedDocs = activeApplicant?.uploadedVcmsDocsCount ?? activeApplicant?.documents.length ?? 0;
+    const displayedRequiredDocs = activeGroup?.vcmsPurposeId ? (activeGroup.vcmsRequiredDocsCount ?? 0) : null;
 
     return (
         <div className="agent-groups-content fade-in">
-            {/* Gizli Fayl Girişi */}
-            <input 
-                type="file" 
-                ref={fileInputRef} 
-                style={{ display: 'none' }} 
-                accept=".pdf,.jpg,.jpeg,.png" 
-                onChange={handleFileSelected} 
-            />
-
             {/* Header: Back & Info */}
             <div className="manage-view-header">
                 <button className="btn-back-link" onClick={handleBackToList}>
@@ -1825,10 +1836,10 @@ export default function AgentGroups() {
             {/* Premium Tabs */}
             <div className="manage-tabs-container">
                 <button className={`premium-tab ${manageTab === 'form' ? 'active' : ''}`} onClick={() => setManageTab('form')}>
-                    1. Application Form (37 Points)
+                    1. Application Form ({displayedFormPct}%)
                 </button>
                 <button className={`premium-tab ${manageTab === 'docs' ? 'active' : ''}`} onClick={() => setManageTab('docs')}>
-                    2. Required Documents ({activeApplicant?.documents.length || 0})
+                    2. Required Documents ({displayedRequiredDocs !== null ? `${displayedUploadedDocs}/${displayedRequiredDocs}` : displayedUploadedDocs})
                 </button>
                 <button className={`premium-tab ${manageTab === 'packages' ? 'active' : ''}`} onClick={() => setManageTab('packages')}>
                     3. Payment Packages ({activeAdminPackages.find(p => p.id === (activeGroup?.packageTier || 'standard'))?.name || 'Standard'})
@@ -1906,7 +1917,7 @@ export default function AgentGroups() {
                                             cursor: isCur ? 'default' : 'pointer',
                                         }}
                                     >
-                                        {isCur ? '✓ Active Group Package' : `Switch Group to ${pkg.name}`}
+                                        {isCur ? 'Active Group Package' : `Switch Group to ${pkg.name}`}
                                     </button>
                                 </div>
                             );
@@ -1915,144 +1926,44 @@ export default function AgentGroups() {
                 </div>
             )}
 
-            {/* --- TAB 1: 37-POINT SCHENGEN FORM --- */}
-            {manageTab === 'form' && (
+            {/* --- TAB 1: COUNTRY-CONFIGURED VCMS APPLICATION FORM --- */}
+            {manageTab === 'form' && manageDossierContext && activeApplicant && (
                 <div className="fade-in">
                     <SchengenQuestionnaire
+                        applicantId={activeApplicant.id}
                         formData={applicantFormData}
                         onFieldChange={(field, value) => setApplicantFormData(prev => ({ ...prev, [field]: value }))}
-                        dossier={activeGroup ? {
-                            id: activeGroup.dossierId || activeGroup.id,
-                            dossierNumber: activeGroup.code || activeGroup.id,
-                            portalType: 'GROUP_AGENT',
-                            status: activeGroup.status,
-                            currentStep: 1,
-                            country: { id: '', code: '', nameEn: activeGroup.destination, nameAz: activeGroup.destination },
-                        } : null}
+                        dossier={manageDossierContext}
                         onOpenMrzModal={() => {}}
                         onSaveForm={handleSaveForm}
+                        onProgressChange={(pct) => setVcmsFormProgress(pct)}
+                        onSaved={(res) => {
+                            if (typeof res?.progress?.progressPct === 'number') {
+                                setVcmsFormProgress(res.progress.progressPct);
+                            }
+                            setVcmsRefreshKey((k) => k + 1);
+                        }}
+                        onFinish={async () => {
+                            setVcmsRefreshKey((k) => k + 1);
+                            await fetchGroups();
+                        }}
                         isCorporateMode={false}
                     />
                 </div>
             )}
 
-            {/* --- TAB 2: DOCUMENTS --- */}
-            {manageTab === 'docs' && (
-                <div className="docs-main-layout fade-in">
-                    <aside className="docs-sidebar">
-                        <div className="docs-tracker-card-vertical">
-                            <div className="tracker-header">
-                                <span>Document Checklist</span>
-                                <span className="tracker-count">{activeApplicant?.documents.length || 0} / {REQUIRED_DOC_TYPES.length} Uploaded</span>
-                            </div>
-                            <div className="tracker-progress-bar">
-                                <div 
-                                    className="progress-fill" 
-                                    style={{ width: `${Math.min(100, Math.round(((activeApplicant?.documents.length || 0) / REQUIRED_DOC_TYPES.length) * 100))}%` }}
-                                ></div>
-                            </div>
-                            <div className="tracker-items-vertical">
-                                {REQUIRED_DOC_TYPES.map(doc => {
-                                    const isUploaded = uploadedDocTypes.has(doc.type);
-                                    const matched = activeApplicant?.documents.find(d => d.requiredDocumentType === doc.type);
-                                    const isRejected = matched?.status === 'REJECTED';
-                                    const isVerified = matched?.status === 'VERIFIED';
-
-                                    return (
-                                        <div key={doc.type} className={`tracker-item-vert ${isRejected ? 'rejected' : isVerified ? 'completed' : isUploaded ? 'completed' : 'pending'}`}>
-                                            <div className="tracker-icon-vert">
-                                                {isRejected ? (
-                                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                                                ) : isUploaded ? (
-                                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>
-                                                ) : (
-                                                    <span className="empty-circle"></span>
-                                                )}
-                                            </div>
-                                            <span className="tracker-label-vert">{doc.title}</span>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        </div>
-                    </aside>
-
-                    <section className="docs-list-premium">
-                        {REQUIRED_DOC_TYPES.map(reqDoc => {
-                            const existing = activeApplicant?.documents.find(d => d.requiredDocumentType === reqDoc.type);
-                            const isUploaded = !!existing;
-                            const isRejected = existing?.status === 'REJECTED';
-                            const isVerified = existing?.status === 'VERIFIED';
-                            const isUploadingThis = uploadingDocType === reqDoc.type;
-
-                            return (
-                                <div 
-                                    key={reqDoc.type} 
-                                    className={`doc-card-premium ${isRejected ? 'rejected' : isVerified ? 'verified' : isUploaded ? 'verified' : 'pending'}`}
-                                >
-                                    <div className="doc-card-icon">
-                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-                                    </div>
-                                    <div className="doc-card-info">
-                                        <div className="doc-card-header">
-                                            <h3>{reqDoc.title}</h3>
-                                            <span className={`doc-badge ${isRejected ? 'rejected' : isVerified ? 'verified' : isUploaded ? 'verified' : 'pending'}`}>
-                                                {isRejected ? 'Action Required' : isVerified ? 'Verified' : isUploaded ? 'Uploaded (Pending Review)' : 'Not Uploaded'}
-                                            </span>
-                                        </div>
-                                        <p className="doc-explanatory-text">{reqDoc.desc}</p>
-                                        
-                                        {isRejected && existing?.operatorNotes && (
-                                            <div className="doc-feedback-alert">
-                                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                                                <div className="feedback-content">
-                                                    <strong>Operator Feedback:</strong>
-                                                    <span>{existing.operatorNotes}</span>
-                                                </div>
-                                            </div>
-                                        )}
-
-                                        {isUploaded && existing?.originalFileName && (
-                                            <div style={{ fontSize: '0.78rem', color: '#64748B', marginTop: '6px' }}>
-                                                Fayl: <strong>{existing.originalFileName}</strong>
-                                            </div>
-                                        )}
-                                    </div>
-                                    <div className="doc-card-actions">
-                                        {isUploaded && existing && (
-                                            <>
-                                                <button 
-                                                    type="button" 
-                                                    className="btn-view-doc" 
-                                                    onClick={() => handleViewDoc(existing)}
-                                                    title="Sənədə yeni tabda bax"
-                                                >
-                                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                                                    View
-                                                </button>
-                                                <button 
-                                                    type="button" 
-                                                    className="btn-remove-doc" 
-                                                    onClick={() => handleRemoveDoc(existing)}
-                                                    title="Sənədi bazadan sil"
-                                                >
-                                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-                                                    Remove
-                                                </button>
-                                            </>
-                                        )}
-                                        <button 
-                                            className="btn-upload-primary" 
-                                            onClick={() => triggerUpload(reqDoc.type)}
-                                            disabled={isUploadingThis}
-                                        >
-                                            {isUploadingThis ? 'Uploading...' : isUploaded ? 'Re-upload File' : 'Upload File'}
-                                        </button>
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </section>
+            {/* --- TAB 2: COUNTRY-CONFIGURED VCMS REQUIRED DOCUMENTS --- */}
+            {manageTab === 'docs' && manageDossierContext && manageUnifiedApplicant && (
+                <div className="fade-in" style={{ marginTop: '16px' }}>
+                    <ApplicantDocumentDesk
+                        applicant={manageUnifiedApplicant}
+                        dossier={manageDossierContext}
+                        refreshKey={vcmsRefreshKey}
+                        onReload={async () => {
+                            setVcmsRefreshKey((k) => k + 1);
+                            await fetchGroups();
+                        }}
+                    />
                 </div>
             )}
         </div>
