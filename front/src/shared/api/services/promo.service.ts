@@ -1,7 +1,8 @@
 import { apiClient } from '../client';
 import { storage } from '../../utils/storage';
+import { getApiBaseUrl } from '../../utils/file.util';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || '/api/v1';
+const API_BASE_URL = getApiBaseUrl();
 
 export type PromoExportReportType = 'REDEMPTIONS' | 'CODES_SUMMARY';
 export type PromoExportFormat = 'CSV' | 'PDF' | 'JSON';

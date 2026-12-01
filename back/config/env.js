@@ -1,4 +1,5 @@
 const path = require('path');
+const crypto = require('crypto');
 require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
 
 const BACKEND_ROOT = path.resolve(__dirname, '..');
@@ -9,16 +10,64 @@ function resolveBackendDir(rawPath, fallbackFolder) {
   return path.resolve(BACKEND_ROOT, rawPath);
 }
 
+function normalizeOrigin(rawUrl) {
+  return String(rawUrl || '').trim().replace(/\/+$/, '');
+}
+
+function parseOriginList(rawList) {
+  if (!rawList) return [];
+  return String(rawList)
+    .split(',')
+    .map((entry) => normalizeOrigin(entry))
+    .filter(Boolean);
+}
+
+function deriveFallbackKey(seed, purpose) {
+  return crypto
+    .createHash('sha256')
+    .update(`${seed}:${purpose}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const IS_PROD = NODE_ENV === 'production';
 
 if (IS_PROD) {
-  const requiredInProd = ['DATABASE_URL', 'JWT_SECRET', 'ENCRYPTION_KEY_V1', 'HMAC_KEY_V1'];
+  const requiredInProd = ['DATABASE_URL', 'JWT_SECRET'];
   const missing = requiredInProd.filter((k) => !process.env[k]);
   if (missing.length > 0) {
     throw new Error(`[ENV FATAL] Missing required production environment variables: ${missing.join(', ')}`);
   }
 }
+
+const JWT_SECRET = process.env.JWT_SECRET || 'eurotech_super_secret_jwt_key_2026_safe_and_secure';
+
+if (IS_PROD && (!process.env.ENCRYPTION_KEY_V1 || !process.env.HMAC_KEY_V1)) {
+  console.warn(
+    '[ENV WARN] ENCRYPTION_KEY_V1 or HMAC_KEY_V1 is not set in production; deriving deterministic fallback keys from JWT_SECRET.'
+  );
+}
+
+const ENCRYPTION_KEY_V1 =
+  process.env.ENCRYPTION_KEY_V1 ||
+  (IS_PROD ? deriveFallbackKey(JWT_SECRET, 'ENCRYPTION_KEY_V1') : 'default_32_byte_secret_key_v1_99');
+
+const ENCRYPTION_KEY_V2 =
+  process.env.ENCRYPTION_KEY_V2 ||
+  (IS_PROD ? deriveFallbackKey(JWT_SECRET, 'ENCRYPTION_KEY_V2') : 'default_32_byte_secret_key_v2_99');
+
+const HMAC_KEY_V1 =
+  process.env.HMAC_KEY_V1 ||
+  (IS_PROD ? deriveFallbackKey(JWT_SECRET, 'HMAC_KEY_V1') : 'default_hmac_secret_key_v1_99999');
+
+const HMAC_KEY_V2 =
+  process.env.HMAC_KEY_V2 ||
+  (IS_PROD ? deriveFallbackKey(JWT_SECRET, 'HMAC_KEY_V2') : 'default_hmac_secret_key_v2_99999');
+
+const FRONTEND_URL = normalizeOrigin(
+  process.env.FRONTEND_URL || process.env.PORTAL_URL || process.env.CUSTOMER_APP_URL || 'http://localhost:5173'
+);
 
 module.exports = {
   BACKEND_ROOT,
@@ -26,13 +75,18 @@ module.exports = {
   NODE_ENV,
   IS_PROD,
   DATABASE_URL: process.env.DATABASE_URL || 'mysql://root:@localhost:3306/eurotech_db',
-  CUSTOMER_APP_URL: process.env.CUSTOMER_APP_URL || 'http://localhost:5173',
-  JWT_SECRET: process.env.JWT_SECRET || 'eurotech_super_secret_jwt_key_2026_safe_and_secure',
+  FRONTEND_URL,
+  PORTAL_URL: FRONTEND_URL,
+  CUSTOMER_APP_URL: FRONTEND_URL,
+  CORS_ORIGINS: parseOriginList(process.env.CORS_ORIGINS || ''),
+  ALLOW_HOSTED_PREVIEWS: process.env.ALLOW_HOSTED_PREVIEWS !== 'false',
+  ADMIN_INITIAL_PASSWORD: process.env.ADMIN_INITIAL_PASSWORD || 'admin123',
+  JWT_SECRET,
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || '7d',
-  ENCRYPTION_KEY_V1: process.env.ENCRYPTION_KEY_V1 || 'default_32_byte_secret_key_v1_99',
-  ENCRYPTION_KEY_V2: process.env.ENCRYPTION_KEY_V2 || 'default_32_byte_secret_key_v2_99',
-  HMAC_KEY_V1: process.env.HMAC_KEY_V1 || 'default_hmac_secret_key_v1_99999',
-  HMAC_KEY_V2: process.env.HMAC_KEY_V2 || 'default_hmac_secret_key_v2_99999',
+  ENCRYPTION_KEY_V1,
+  ENCRYPTION_KEY_V2,
+  HMAC_KEY_V1,
+  HMAC_KEY_V2,
   EUR_TO_AZN_RATE: Number(process.env.EUR_TO_AZN_RATE || 1.85),
   ENABLE_OTP_VERIFICATION: process.env.ENABLE_OTP_VERIFICATION === 'true',
   STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY || 'sk_test_mock_eurotech_stripe_key',

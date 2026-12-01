@@ -1,4 +1,5 @@
 const prisma = require('../../../config/db');
+const env = require('../../../config/env');
 const { generateSecureToken, hashToken } = require('../../../utils/token.util');
 const vcmsService = require('../../vcms/services/vcms.service');
 const documentService = require('../../document/document.service');
@@ -85,7 +86,7 @@ async function generateDelegationLink({ corporateUserId, employeeId, batchId }) 
     },
   });
 
-  const appUrl = process.env.PORTAL_URL || 'http://localhost:5173';
+  const appUrl = env.FRONTEND_URL || 'http://localhost:5173';
   const delegationUrl = `${appUrl}/corporate/delegation?token=${rawToken}${batchId ? `&batchId=${encodeURIComponent(batchId)}` : ''}`;
 
   return {

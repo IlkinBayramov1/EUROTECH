@@ -1,4 +1,5 @@
 const bcrypt = require('bcryptjs');
+const env = require('../config/env');
 
 const OFFICIAL_COUNTRIES = [
   { code: 'HU', nameAz: 'Macarıstan', nameEn: 'Hungary', nameRu: 'Венгрия', flagUrl: 'https://flagcdn.com/w80/hu.png' },
@@ -179,7 +180,7 @@ async function bootstrapSystemData(prisma) {
     });
 
     if (!existingAdmin) {
-      const adminPasswordHash = await bcrypt.hash('admin123', 10);
+      const adminPasswordHash = await bcrypt.hash(env.ADMIN_INITIAL_PASSWORD || 'admin123', 10);
       await prisma.user.create({
         data: {
           email: 'admin@eurotech.services',
@@ -196,7 +197,7 @@ async function bootstrapSystemData(prisma) {
       });
     }
 
-    // 6. Ensure Base System Settings
+    // 6. Ensure Base System Settings (never overwrite Admin-modified values on restart)
     const baseSettings = [
       { key: 'EUR_TO_AZN_RATE', value: '1.80', valueType: 'NUMBER', description: 'Official EUR to AZN conversion rate' },
       { key: 'BASE_CURRENCY', value: 'EUR', valueType: 'STRING', description: 'Primary consular accounting currency' },
@@ -207,7 +208,7 @@ async function bootstrapSystemData(prisma) {
     for (const s of baseSettings) {
       await prisma.systemSetting.upsert({
         where: { key: s.key },
-        update: { value: s.value, valueType: s.valueType, description: s.description },
+        update: {},
         create: { key: s.key, value: s.value, valueType: s.valueType, description: s.description },
       });
     }

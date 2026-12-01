@@ -1,7 +1,7 @@
 import { storage } from '../utils/storage';
-import { getBackendOrigin, getFileUrl } from './file.util';
+import { getApiBaseUrl, getBackendOrigin, getFileUrl } from './file.util';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || '/api/v1';
+const API_BASE_URL = getApiBaseUrl();
 
 /**
  * Universal authenticated file downloader for PDFs, ZIP archives, and documents.

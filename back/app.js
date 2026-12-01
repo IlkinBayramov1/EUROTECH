@@ -15,8 +15,9 @@ const authMiddleware = require('./middlewares/auth.middleware');
 const { requireRoles } = require('./middlewares/role.middleware');
 
 const app = express();
+app.locals.bootstrapReady = false;
 
-// Trust reverse proxy (Nginx, Docker, Cloudflare)
+// Trust reverse proxy (Render, Cloudflare, Nginx, Docker)
 app.set('trust proxy', 1);
 
 // Gzip / Brotli HTTP Response Compression
@@ -32,7 +33,7 @@ app.use(
         scriptSrc: ["'self'", "'unsafe-inline'", 'https://js.stripe.com'],
         frameSrc: ["'self'", 'https://js.stripe.com', 'https://hooks.stripe.com'],
         imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-        connectSrc: ["'self'", 'https://api.stripe.com', 'https://*.eurotech.az', 'http://localhost:*', 'http://127.0.0.1:*'],
+        connectSrc: ["'self'", 'https:', 'http://localhost:*', 'http://127.0.0.1:*'],
       },
     },
     hsts: {
@@ -43,24 +44,40 @@ app.use(
   })
 );
 
-// Strict CORS Policy
-const allowedOrigins = [
+// Dynamic Production-Ready CORS Policy
+const allowedOrigins = new Set([
   'https://eurotech.az',
+  'https://www.eurotech.az',
   'https://customer.eurotech.az',
   'https://agent.eurotech.az',
   'https://corporate.eurotech.az',
   'https://admin.eurotech.az',
-];
+  ...(env.FRONTEND_URL ? [env.FRONTEND_URL] : []),
+  ...(Array.isArray(env.CORS_ORIGINS) ? env.CORS_ORIGINS : []),
+]);
+
+const LOCAL_ORIGIN_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const HOSTED_PREVIEW_ORIGIN_REGEX = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(vercel\.app|pages\.dev|netlify\.app|onrender\.com)$/i;
+
+function isOriginAllowed(origin) {
+  if (!origin) return true;
+  const normalized = String(origin).trim().replace(/\/+$/, '');
+  if (allowedOrigins.has('*') || allowedOrigins.has(normalized)) return true;
+  if (LOCAL_ORIGIN_REGEX.test(normalized)) return true;
+  if (env.ALLOW_HOSTED_PREVIEWS && HOSTED_PREVIEW_ORIGIN_REGEX.test(normalized)) return true;
+  return false;
+}
+
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || origin.includes('localhost') || origin.includes('127.0.0.1') || allowedOrigins.includes(origin)) {
+      if (isOriginAllowed(origin)) {
         return callback(null, true);
       }
-      return callback(new Error('CORS policy: Not allowed by CORS'));
+      return callback(null, false);
     },
     credentials: true,
-    exposedHeaders: ['X-Correlation-ID', 'Content-Disposition'],
+    exposedHeaders: ['X-Correlation-ID', 'Content-Disposition', 'X-Export-Row-Count'],
   })
 );
 
@@ -96,7 +113,7 @@ app.use((req, res, next) => {
 // Secure static uploads & archives with cross-origin & framing support
 const allowCrossOriginAssetHeaders = (allowWildcardOrigin = false) => (req, res, next) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-  if (allowWildcardOrigin) {
+  if (allowWildcardOrigin && !res.getHeader('Access-Control-Allow-Origin')) {
     res.setHeader('Access-Control-Allow-Origin', '*');
   }
   res.removeHeader('X-Frame-Options');
@@ -123,6 +140,15 @@ app.use(
   express.static(env.ARCHIVE_DIR)
 );
 
+// Root Service Info Endpoint
+app.get('/', (req, res) => {
+  res.json({
+    status: 'UP',
+    service: 'EUROTECH Visa & Immigration Enterprise Backend',
+    health: '/api/health',
+  });
+});
+
 // API Routes Mounting
 app.use('/api', apiRoutes);
 
@@ -130,6 +156,7 @@ app.use('/api', apiRoutes);
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'UP',
+    ready: Boolean(app.locals.bootstrapReady),
     service: 'EUROTECH Visa & Immigration Enterprise Backend',
     timestamp: new Date(),
   });

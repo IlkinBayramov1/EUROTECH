@@ -1,5 +1,6 @@
 import { apiClient } from '../client';
 import { storage } from '../../utils/storage';
+import { getApiBaseUrl } from '../../utils/file.util';
 import type { DashboardRange } from '@/shared/types/admin.types';
 import type { AgentDashboardAnalytics, AgentGroupStageFilter } from '@/shared/types/agent.types';
 
@@ -108,7 +109,7 @@ export const agentService = {
 
   exportCsv: async () => {
     const token = getAuthToken();
-    const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api/v1';
+    const API_URL = getApiBaseUrl();
     const res = await fetch(`${API_URL}/agent/transactions/export-csv`, {
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {})
@@ -123,7 +124,7 @@ export const agentService = {
 
   getCsvUrl: () => {
     const token = getAuthToken();
-    const baseUrl = `${import.meta.env.VITE_API_URL || 'http://localhost:5000/api/v1'}/agent/transactions/export-csv`;
+    const baseUrl = `${getApiBaseUrl()}/agent/transactions/export-csv`;
     return token ? `${baseUrl}?token=${encodeURIComponent(token)}` : baseUrl;
   },
 

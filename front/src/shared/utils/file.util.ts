@@ -1,12 +1,22 @@
 /**
- * File & Storage URL Resolution Utilities
- * Dynamically resolves file URLs against the active backend origin (from VITE_API_URL or window.location)
- * instead of hardcoding localhost:5000.
+ * File & API URL Resolution Utilities
+ * Dynamically resolves API and static asset URLs from VITE_API_URL (or relative /api/v1 proxy)
+ * without hardcoding localhost:5000.
  */
 
+export function getApiBaseUrl(): string {
+  const raw = (import.meta.env.VITE_API_URL || '/api/v1').trim().replace(/\/+$/, '');
+  if (!raw) return '/api/v1';
+  // If an absolute backend origin was configured without /api/v1 (e.g. https://eurotech-api.onrender.com), append /api/v1
+  if (/^https?:\/\/[^/]+$/i.test(raw)) {
+    return `${raw}/api/v1`;
+  }
+  return raw;
+}
+
 export function getBackendOrigin(): string {
-  const apiUrl = (import.meta.env.VITE_API_URL || 'http://localhost:5000/api/v1').trim();
-  // Strip trailing /api/v1 or /api
+  const apiUrl = getApiBaseUrl();
+  // Strip trailing /api/v1 or /api; returns '' for relative '/api/v1' so Vite/Nginx proxies work cleanly
   const origin = apiUrl.replace(/\/api(\/v\d+)?\/?$/, '');
   return origin;
 }

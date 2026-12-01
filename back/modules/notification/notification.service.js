@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const env = require('../../config/env');
 const { sendEmail } = require('../../utils/email.util');
 
 function loadTemplate(templateName, variables = {}) {
@@ -27,7 +28,7 @@ async function sendOtpNotification(email, otpCode) {
 }
 
 async function sendSetPasswordNotification(email, fullName, username, rawToken) {
-  const customerAppUrl = process.env.CUSTOMER_APP_URL || 'https://customer.eurotech.az';
+  const customerAppUrl = env.FRONTEND_URL;
   const setPasswordLink = `${customerAppUrl}/set-password?token=${rawToken}`;
 
   const html = loadTemplate('setPassword', {
@@ -126,7 +127,7 @@ async function sendCorporateExpiryRadarNotification({ hrEmail, hrFullName, expir
 }
 
 async function sendPasswordResetNotification(email, fullName, rawToken) {
-  const customerAppUrl = process.env.CUSTOMER_APP_URL || 'https://customer.eurotech.az';
+  const customerAppUrl = env.FRONTEND_URL;
   const resetPasswordLink = `${customerAppUrl}/reset-password?token=${rawToken}`;
 
   const html = `
@@ -174,7 +175,7 @@ async function sendAdditionalDocumentRequestNotification({
   dueDate = null,
   portalLink = '',
 }) {
-  const customerAppUrl = process.env.PORTAL_URL || process.env.CUSTOMER_APP_URL || 'http://localhost:5173';
+  const customerAppUrl = env.FRONTEND_URL;
   const resolvedLink = portalLink
     ? portalLink.startsWith('http')
       ? portalLink

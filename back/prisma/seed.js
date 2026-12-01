@@ -98,17 +98,19 @@ async function ensureVisaCategory(countryId, categoryDef) {
 async function main() {
   console.log('Seeding EUROTECH production database (Core Admin & System Config only)...');
 
-  // 1. Single Master Admin Account
-  const adminPassword = await bcrypt.hash('admin123', 10);
+  // 1. Single Master Admin Account (preserve existing password unless FORCE_RESET_ADMIN_PASSWORD=true)
+  const initialAdminPassword = process.env.ADMIN_INITIAL_PASSWORD || 'admin123';
+  const adminPassword = await bcrypt.hash(initialAdminPassword, 10);
+  const adminUpdateData = {
+    accountStatus: 'ACTIVE',
+    isVerified: true,
+    role: 'ADMIN',
+    fullName: 'E. Abdullayev',
+    ...(process.env.FORCE_RESET_ADMIN_PASSWORD === 'true' ? { passwordHash: adminPassword } : {}),
+  };
   const adminUser = await prisma.user.upsert({
     where: { email: 'admin@eurotech.services' },
-    update: {
-      accountStatus: 'ACTIVE',
-      isVerified: true,
-      role: 'ADMIN',
-      fullName: 'E. Abdullayev',
-      passwordHash: adminPassword,
-    },
+    update: adminUpdateData,
     create: {
       email: 'admin@eurotech.services',
       passwordHash: adminPassword,
